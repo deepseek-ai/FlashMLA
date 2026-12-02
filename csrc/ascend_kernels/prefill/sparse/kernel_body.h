@@ -891,6 +891,10 @@ __simd_vf__ void Kernel<CONFIG>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBuf
     vector_bool is_row_all_masked;
     asc_eq_scalar(is_row_all_masked, row_max, std::numeric_limits<float>::lowest(), row_lane_mask);
 
+    // Mask invalid rows to prevent log(0) or 1/0
+    vector_bool valid_rows;
+    asc_not(valid_rows, is_row_all_masked, row_lane_mask);
+
     if constexpr (HAVE_Q_NORM) {
         vector_float sm_scale_div_rms;
         asc_loadalign(sm_scale_div_rms, ub_buf.sm_scale_div_rms[job_idx % NUM_SM_SCALE_DIV_RMS_BUFS]);
@@ -909,7 +913,7 @@ __simd_vf__ void Kernel<CONFIG>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBuf
     asc_storealign(ub_buf.row_max[job_idx&1], row_max, full_mask);
     
     vector_float lse;
-    asc_ln(lse, row_sum, full_mask);
+    asc_ln(lse, row_sum, valid_rows);
     asc_add(lse, lse, row_max_for_o, full_mask);
     vdup(lse, +std::numeric_limits<float>::infinity(),is_row_all_masked, MODE_MERGING);
     asc_storealign(ub_buf.row_sum[job_idx&1], lse, full_mask);
@@ -918,12 +922,13 @@ __simd_vf__ void Kernel<CONFIG>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBuf
     if constexpr (HAVE_ATTN_SINK) {
         vector_float attn_sink;
         asc_loadalign(attn_sink, ub_buf.attn_sink);
-        asc_exp_sub(attn_sink, attn_sink, row_max_for_o, full_mask);
+        // An all-masked row's `row_max_for_o` is `lowest * sm_scale`, so this exp would be +inf without the mask
+        asc_exp_sub(attn_sink, attn_sink, row_max_for_o, valid_rows);
         asc_add(row_sum_for_denorm, row_sum_for_denorm, attn_sink, full_mask);
     }
     vector_float denorm;
     asc_duplicate_scalar(denorm, 1.0f);
-    asc_div(denorm, denorm, row_sum_for_denorm, full_mask);
+    asc_div(denorm, denorm, row_sum_for_denorm, valid_rows);
     vdup(denorm, 0, is_row_all_masked, MODE_MERGING);
 
     if constexpr (HAVE_Q_O_ROPE_AND_O_CAST) {
@@ -1231,11 +1236,16 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
     };
 
     auto _get_outer_loop_args = [&](uint32_t job_idx, uint32_t s_q_idx) __aicore__ -> OuterLoopArgs {
-        uint32_t topk_length = params.topk_length != nullptr ? (uint32_t)params.topk_length[s_q_idx] : params.topk;
+        // Graph padding can pass a topk_length outside [0, topk]; clamp it before the unsigned block arithmetic below, which would otherwise underflow / overrun
+        uint32_t topk_length = params.topk;
+        if (params.topk_length != nullptr)
+            topk_length = (uint32_t)min(max(params.topk_length[s_q_idx], 0), (int)params.topk);
         uint32_t num_topk_blocks = max((topk_length + B_TOPK - 1) / B_TOPK, 2u);    // Each q token must have at least 2 blocks, since we may enable partial copy out
         uint32_t extra_topk_length, num_orig_topk_blocks;
         if constexpr (IS_DECODE) {
-            extra_topk_length = params.extra_topk_length != nullptr ? (uint32_t)params.extra_topk_length[s_q_idx] : params.extra_topk;
+            extra_topk_length = params.extra_topk;
+            if (params.extra_topk_length != nullptr)
+                extra_topk_length = (uint32_t)min(max(params.extra_topk_length[s_q_idx], 0), (int)params.extra_topk);
             uint32_t num_extra_topk_blocks = (extra_topk_length + B_TOPK - 1) / B_TOPK;
             num_orig_topk_blocks = num_topk_blocks;
             num_topk_blocks += num_extra_topk_blocks;
@@ -1369,11 +1379,14 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 index_base = params.indices + args.batch_or_s_q_idx * params.stride_indices_s_q + kv_block_idx * B_TOPK;
             }
             get_buf(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES, false);
-            asc_copy_gm2ub(
-                ub_buf.indices,
-                index_base,
-                index_copy_len * sizeof(int32_t)
-            );
+            // Graph padding can set topk_length to 0, which would issue a 0-byte MTE2 burst that the simulator flags as illegal
+            if (index_copy_len > 0) {
+                asc_copy_gm2ub(
+                    ub_buf.indices,
+                    index_base,
+                    index_copy_len * sizeof(int32_t)
+                );
+            }
             rls_buf(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES, false);
         };
 
