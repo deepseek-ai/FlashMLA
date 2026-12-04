@@ -404,7 +404,7 @@ def run_decode_test(p: TestParam) -> bool:
         flops_and_mem_vol = lib.count_flop_and_mem_vol_for_decode(p, t)
         fused_time = kk.bench(run_fused_norm_rope_attn_rope_cast_decode, num_tests=p.num_runs).get_kernel_time(profile_target_kernel_name)
         fused_flops = flops_and_mem_vol.flop/fused_time/1e12
-        fused_mem_bw = flops_and_mem_vol.mem_vol/fused_time/1e12
+        fused_mem_bw = flops_and_mem_vol.mem_vol_with_fp8_out/fused_time/1e12
         print(f"Fused decode: {fused_time*1e6:4.0f} us, {fused_flops:6.1f} TFlops, {fused_mem_bw:4.2f} TBps")
 
     is_correct = True

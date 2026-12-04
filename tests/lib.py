@@ -456,6 +456,7 @@ class FlopsAndMemVolStatistics:
     fwd_prefill_with_fp8_out_mem_vol: float
 
 def count_flop_and_mem_vol(p: TestParam, t: Testcase) -> FlopsAndMemVolStatistics:
+    """Estimate FLOPs and memory volume for BF16 and FP8 prefill outputs."""
     total_topk = (p.s_q*p.topk) if t.topk_length is None else t.topk_length.sum().item()
     indices_valid_mask = (t.indices >= 0) & (t.indices < p.s_kv)
     if t.topk_length is not None:
@@ -463,12 +464,14 @@ def count_flop_and_mem_vol(p: TestParam, t: Testcase) -> FlopsAndMemVolStatistic
     num_valid_indices = int(indices_valid_mask.sum().item())
 
     fwd_flop = 2 * total_topk * p.h_q * (p.d_qk + p.d_v)
-    fwd_prefill_mem_vol = num_valid_indices*p.d_qk*2 + p.s_q*p.h_q*(p.d_qk+p.d_v)*2
+    out_elements = p.s_q * p.h_q * p.d_v
+    fwd_prefill_mem_vol = 2 * (num_valid_indices * p.d_qk + p.s_q * p.h_q * p.d_qk + out_elements)
     return FlopsAndMemVolStatistics(
         num_valid_indices,
         fwd_flop,
         fwd_prefill_mem_vol,
-        fwd_prefill_mem_vol - p.s_q*p.h_q*p.d_v,    # The FP8 output only stores d_v bytes per element (and no separate SF traffic is counted)
+        # FP8 output: 1 byte per element plus 1 scale byte per 32 elements; excludes LSE and max logits.
+        fwd_prefill_mem_vol - out_elements + out_elements // 32,
     )
 
 @dataclasses.dataclass
@@ -477,9 +480,11 @@ class FlopsAndMemVolStatisticsForDecode:
     FLOPs and memory volume statistics for decoding
     """
     flop: float
-    mem_vol: float
+    mem_vol: float  # BF16 output
+    mem_vol_with_fp8_out: float  # FP8 output and packed scale factors
 
 def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> FlopsAndMemVolStatisticsForDecode:
+    """Estimate FLOPs and memory volume for BF16 and FP8 decode outputs."""
     assert p.decode
     b = p.decode.b
 
@@ -507,14 +512,17 @@ def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> Flo
         return get_num_retrieved_tokens(kv_scope) * layout.get_bytes_per_token()
 
     compute_flop = 2 * p.h_q * num_attended_tokens * (p.d_qk + p.d_v)
+    out_elements = b * p.s_q * p.h_q * p.d_v
     mem_vol = sum([
         2 * b * p.s_q * p.h_q * p.d_qk, # Q
         kv_bytes(t.kv_scope) + (kv_bytes(t.extra_kv_scope) if t.extra_kv_scope is not None else 0),   # K
-        2 * b * p.s_q * p.h_q * p.d_v, # O
+        2 * out_elements, # O
     ])
     return FlopsAndMemVolStatisticsForDecode(
         compute_flop,
-        mem_vol
+        mem_vol,
+        # FP8 output: 1 byte per element plus 1 scale byte per 32 elements; excludes LSE.
+        mem_vol - out_elements + out_elements // 32,
     )
 
     
