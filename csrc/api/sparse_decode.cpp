@@ -129,6 +129,7 @@ protected:
 class SparseDecodeImpl : public SparseDecodeImplBase {
     DECLARE_SUPPORTED_FEATURES(
         SparseDecodeFeatures::HEAD_64,
+        SparseDecodeFeatures::HEAD_128,
         SparseDecodeFeatures::ATTN_SINK,
         SparseDecodeFeatures::TOPK_LENGTH,
         SparseDecodeFeatures::EXTRA_KVCACHE,
@@ -150,16 +151,20 @@ public:
 protected:
     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
         dispatch_kv_formats(SupportedKVFormats{}, params.model_type, params.extra_model_type, [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE>() {
-            DISPATCH_BOOLEAN_FLAG(params.attn_sink != nullptr, HAVE_ATTN_SINK, ([&]() {
-                static constexpr ascend::prefill::sparse_fwd::Config CONFIG = {
-                    SparseAttnFwdMode::Decode,
-                    64,
-                    640,
-                    HAVE_ATTN_SINK,
-                    MODEL_TYPE,
-                    EXTRA_MODEL_TYPE
-                };
-                ascend::prefill::sparse_fwd::run_sparse_fwd_kernel<CONFIG>(params);
+            DISPATCH_NUM_HEADS(params.h_q, H_Q, ([&]() {
+                DISPATCH_BOOLEAN_FLAG(params.attn_sink != nullptr, HAVE_ATTN_SINK, ([&]() {
+                    static constexpr ascend::prefill::sparse_fwd::Config CONFIG = {
+                        SparseAttnFwdMode::Decode,
+                        H_Q,
+                        640,
+                        HAVE_ATTN_SINK,
+                        MODEL_TYPE,
+                        EXTRA_MODEL_TYPE,
+                        /*HAVE_Q_O_ROPE_AND_O_CAST=*/false,
+                        /*HAVE_Q_NORM=*/false
+                    };
+                    ascend::prefill::sparse_fwd::run_sparse_fwd_kernel<CONFIG>(params);
+                }));
             }));
         });
     }
@@ -181,9 +186,10 @@ sparse_decode_fwd(
     const std::optional<Tensor> &extra_indices,
     const std::optional<Tensor> &extra_topk_length,
     int64_t d_v,
-    double sm_scale,
+    double sm_scale_fp64,   // Use double since Torch's stable API only accepts double instead of float
     bool enable_batch_invariant
 ) {
+    const float sm_scale = static_cast<float>(sm_scale_fp64);
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
     // Check the architecture
     Arch arch = Arch();
@@ -342,7 +348,7 @@ sparse_decode_fwd(
 
     SparseAttnDecodeParams params = {
         b, s_q, h_q, h_kv, d_qk, static_cast<int>(d_v),
-        static_cast<float>(sm_scale), static_cast<float>(sm_scale * LOG_2_E),
+        sm_scale, sm_scale * LOG_2_E,
         num_blocks, page_block_size, topk,
         model_type, extra_model_type,
 
