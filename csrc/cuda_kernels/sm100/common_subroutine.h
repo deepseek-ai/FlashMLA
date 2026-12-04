@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string.h>
 #include <cute/tensor.hpp>
 #include <kerutils/kerutils.cuh>
 
@@ -116,12 +117,12 @@ void retrieve_mask_and_reduce_p(
     bool is_all_valid;
     if constexpr (NUM_ELEMS_PER_THREAD == 32) {
         uint32_t mask_word;
-        __builtin_memcpy(&mask_word, is_k_valid_masks, sizeof(mask_word));
+        memcpy(&mask_word, is_k_valid_masks, sizeof(mask_word));
         is_all_valid = (mask_word == 0xFFFFFFFFu);
     } else {
         static_assert(NUM_ELEMS_PER_THREAD == 48);
         uint64_t mask_word = 0;
-        __builtin_memcpy(&mask_word, is_k_valid_masks, 6);
+        memcpy(&mask_word, is_k_valid_masks, 6);
         is_all_valid = (mask_word & 0xFFFFFFFFFFFFull) == 0xFFFFFFFFFFFFull;
     }
     if (!is_all_valid) {
