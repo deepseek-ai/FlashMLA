@@ -251,6 +251,13 @@ def build_on_ascend_platform():
     import torch_npu
 
     arch = os.environ.get("ASCEND_NPU_ARCH", "dav-3510")
+    is_2201 = arch == "dav-2201"
+    api_sources = (["csrc/api/api.cpp", "csrc/api/sparse_attention_2201.cpp"]
+                   if is_2201 else API_SOURCES)
+    kernel_sources = (["csrc/ascend_kernels/arch2201/matmul.asc",
+                       "csrc/ascend_kernels/arch2201/vector.asc",
+                       "csrc/ascend_kernels/arch2201/prefill_fused.asc"]
+                      if is_2201 else ASCEND_KERNEL_SOURCES)
     asc_home = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
     if not os.path.isdir(asc_home):
         raise RuntimeError(
@@ -270,9 +277,9 @@ def build_on_ascend_platform():
         CppExtension(
             name=EXT_NAME_ASCEND,
             sources=[
-                *API_SOURCES,
+                *api_sources,
                 "csrc/api/ascend_stream.cpp",
-                *ASCEND_KERNEL_SOURCES,
+                *kernel_sources,
             ],
             extra_compile_args={
                 "cxx": [

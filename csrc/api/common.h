@@ -183,7 +183,7 @@ static constexpr std::size_t get_enum_max(){
 }
 
 template<typename T> requires std::is_enum_v<T>
-static constexpr std::string get_dynamic_enum_name(T value){
+static inline std::string get_dynamic_enum_name(T value){
     constexpr std::size_t num = get_enum_max<T>();
     constexpr auto names = []<std::size_t... Is>(std::index_sequence<Is...>){
         return std::array<std::string_view, num>{
