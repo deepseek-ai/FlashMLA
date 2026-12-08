@@ -31,13 +31,6 @@ extern "C" int flash_mla_2201_prefill_fused(
     uint64_t query_stride, uint64_t head_stride, uint64_t token_stride,
     uint64_t index_stride, uint32_t blocks, void* stream);
 
-extern "C" int flash_mla_2201_prefill_fused_bm(
-    void* q, void* kv, void* indices, void* lengths, void* sink,
-    void* out, void* maxima, void* lse, void* workspace, void* kv_half,
-    uint32_t queries, uint32_t tokens, uint32_t heads, float scale,
-    uint64_t query_stride, uint64_t head_stride, uint64_t token_stride,
-    uint64_t index_stride, uint32_t blocks, void* stream);
-
 extern "C" int flash_mla_2201_gather(
     void* kv, void* indices, void* lengths, void* extra_kv, void* extra_indices, void* extra_lengths,
     void* gathered, void* mask, uint32_t queries, uint32_t tokens, uint32_t topk,

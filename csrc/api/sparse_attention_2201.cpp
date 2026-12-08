@@ -59,11 +59,9 @@ std::vector<Tensor> run_attention(
     KU_CHECK_NDIM(extra_indices, 3);
     KU_CHECK_NDIM(extra_topk_length, 1);
     KU_CHECK_DTYPE(q, ScalarType::BFloat16);
-    KU_CHECK_DTYPE(kv, ScalarType::BFloat16);
     KU_CHECK_DTYPE(indices, ScalarType::Int);
     KU_CHECK_DTYPE(attn_sink, ScalarType::Float);
     KU_CHECK_DTYPE(topk_length, ScalarType::Int);
-    KU_CHECK_DTYPE(extra_kv, ScalarType::BFloat16);
     KU_CHECK_DTYPE(extra_indices, ScalarType::Int);
     KU_CHECK_DTYPE(extra_topk_length, ScalarType::Int);
 
@@ -133,27 +131,13 @@ std::vector<Tensor> run_attention(
         Tensor workspace = torch::stable::new_empty(q, {workspace_size}, ScalarType::Byte);
         void* kv_half = workspace.data_ptr();
         void* per_core_workspace = offset(kv_half, flash_mla_2201_prefill_kv_half_bytes(tokens));
-        // The block-major explicit pipeline is numerically correct but slower
-        // than the production Matmul path on 910C; keep it behind a switch for
-        // further experiments without regressing the default dispatch.
-        constexpr bool kEnableBlockMajorPrefill = false;
-        if (kEnableBlockMajorPrefill && heads == 64) {
-            check_launch(flash_mla_2201_prefill_fused_bm(
-                q.data_ptr(), kv.data_ptr(), indices.data_ptr(),
-                topk_length ? topk_length->data_ptr() : nullptr,
-                attn_sink ? attn_sink->data_ptr() : nullptr,
-                out.data_ptr(), maxima.data_ptr(), lse.data_ptr(), per_core_workspace, kv_half,
-                queries, tokens, heads, sm_scale, q.stride(0), q.stride(1),
-                main_layout.token_stride, indices.stride(0), blocks, get_current_stream()), "fused prefill bm");
-        } else {
-            check_launch(flash_mla_2201_prefill_fused(
-                q.data_ptr(), kv.data_ptr(), indices.data_ptr(),
-                topk_length ? topk_length->data_ptr() : nullptr,
-                attn_sink ? attn_sink->data_ptr() : nullptr,
-                out.data_ptr(), maxima.data_ptr(), lse.data_ptr(), per_core_workspace, kv_half,
-                queries, tokens, heads, sm_scale, q.stride(0), q.stride(1),
-                main_layout.token_stride, indices.stride(0), blocks, get_current_stream()), "fused prefill");
-        }
+        check_launch(flash_mla_2201_prefill_fused(
+            q.data_ptr(), kv.data_ptr(), indices.data_ptr(),
+            topk_length ? topk_length->data_ptr() : nullptr,
+            attn_sink ? attn_sink->data_ptr() : nullptr,
+            out.data_ptr(), maxima.data_ptr(), lse.data_ptr(), per_core_workspace, kv_half,
+            queries, tokens, heads, sm_scale, q.stride(0), q.stride(1),
+            main_layout.token_stride, indices.stride(0), blocks, get_current_stream()), "fused prefill");
         return {out, maxima, lse};
     }
     int64_t padded_topk = 8192;
