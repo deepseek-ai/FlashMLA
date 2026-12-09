@@ -285,6 +285,7 @@ struct AuxParams {
     FastDivMod extra_page_block_size_fast_div_mod;
 };
 
+template<bool SplitScaleHeads = false>
 static __aicore__ void sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params);
 
 static void run(const Params &params);

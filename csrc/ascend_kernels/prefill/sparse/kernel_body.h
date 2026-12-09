@@ -1212,6 +1212,7 @@ __simd_vf__ void Kernel<CONFIG>::get_final_output_vf_with_cast_and_rope_stage2(_
 
 
 template<Config CONFIG>
+template<bool SplitScaleHeads>
 __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params) {
     AscendC::InitSocState();
 
@@ -2029,28 +2030,57 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 total_q = (uint32_t)params.s_q;
             }
+            constexpr uint32_t query_rows_per_tile = NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+            // Scratch layout: [query row][fragment][head][scale byte].
+            constexpr uint32_t scale_bytes_per_head_fragment = 4;
+            // The output stores two scale bytes per uint16_t column.
+            constexpr uint32_t scale_pairs_per_head = NUM_SCALES_PER_TOKEN / 2;
+            // Eight heads form one aligned 32-byte block per fragment.
+            constexpr uint32_t heads_per_tile = SplitScaleHeads ? 8 : H_Q;
+            constexpr uint32_t head_tiles = H_Q / heads_per_tile;
+            const uint32_t vector_core_idx = get_block_idx() * NUM_VEC_CORE_PER_AI_CORE + get_subblockid();
+
+            // The row-only path walks query row offsets. The split path walks
+            // flattened (query tile, head tile) indices instead.
+            uint32_t work_start = vector_core_idx * query_rows_per_tile;
+            uint32_t work_end = total_q;
+            uint32_t work_stride = params.num_sm * NUM_VEC_CORE_PER_AI_CORE * query_rows_per_tile;
+            if constexpr (SplitScaleHeads) {
+                const uint32_t query_tiles = (total_q + query_rows_per_tile - 1) / query_rows_per_tile;
+                work_start = vector_core_idx;
+                work_end = query_tiles * head_tiles;
+                // The single-wave dispatch launches total_q * NUM_HEAD_SPLITS AI cores.
+                work_stride = total_q * NUM_HEAD_SPLITS * NUM_VEC_CORE_PER_AI_CORE;
+            }
             #pragma unroll 1
-            for (uint32_t s_q_idx = (get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE; s_q_idx < total_q; s_q_idx += params.num_sm * NUM_VEC_CORE_PER_AI_CORE * NUM_Q_TOKENS_PER_SF_TRANSPOSE) {
-                uint32_t num_tokens = min(NUM_Q_TOKENS_PER_SF_TRANSPOSE, total_q - s_q_idx);
+            for (uint32_t work = work_start; work < work_end; work += work_stride) {
+                const uint32_t first_query_row = SplitScaleHeads ? work / head_tiles * query_rows_per_tile : work;
+                const uint32_t first_head = SplitScaleHeads ? work % head_tiles * heads_per_tile : 0;
+                const uint32_t num_query_rows = min(query_rows_per_tile, total_q - first_query_row);
 
                 uint32_t cur_buf_idx = nxt_buf_idx;
                 plus_one_and_mod<NUM_SF_TRANSPOSE_BUFS>(nxt_buf_idx);
 
                 get_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+                const uint64_t scratch_offset_bytes =
+                    (uint64_t)first_query_row * (H_Q * NUM_SCALES_PER_TOKEN) + first_head * scale_bytes_per_head_fragment;
                 asc_ndim_copy_gm2ub(
                     (__ubuf__ uint16_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    (__gm__ uint16_t*)(params.out_sf_scratchpad + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN)),
-                    2, H_Q, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
+                    (__gm__ uint16_t*)(params.out_sf_scratchpad + scratch_offset_bytes),
+                    2, heads_per_tile, NUM_SCALES_PER_TOKEN / scale_bytes_per_head_fragment, num_query_rows, 1,
                     0, 0, true, asc_load_l2_cache_mode::NOTALLOC_CLEAN
                 );
                 rls_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
 
                 get_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+                // Output layout: [head][scale pair][query row], with a padded column stride.
+                const uint64_t output_offset_pairs =
+                    (uint64_t)first_head * scale_pairs_per_head * params.stride_out_sf_head_dim + first_query_row;
                 asc_copy_ub2gm_align(
-                    (__gm__ uint8_t*)(params.out_sf) + s_q_idx * sizeof(uint16_t),
+                    (__gm__ uint8_t*)(params.out_sf) + output_offset_pairs * sizeof(uint16_t),
                     (__ubuf__ uint8_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    H_Q * NUM_SCALES_PER_TOKEN / 4 * 2,
-                    num_tokens * sizeof(uint16_t),
+                    heads_per_tile * scale_pairs_per_head,
+                    num_query_rows * sizeof(uint16_t),
                     asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
                     params.stride_out_sf_head_dim * sizeof(uint16_t),
                     NUM_Q_TOKENS_PER_SF_TRANSPOSE * sizeof(uint16_t)
@@ -2416,6 +2446,12 @@ __global__ __mix__(1, 2) void sparse_attn_fwd_kernel(const typename Kernel::Para
     Kernel::sparse_attn_fwd_kernel_devfunc(params, aux_params);
 }
 
+template<typename Kernel>
+__global__ __mix__(1, 2) void sparse_attn_fwd_split_scale_heads_kernel(
+    const typename Kernel::Params params, const typename Kernel::AuxParams aux_params) {
+    Kernel::template sparse_attn_fwd_kernel_devfunc<true>(params, aux_params);
+}
+
 inline uint32_t min(uint32_t x, uint32_t y) {
     return x < y ? x : y;
 }
@@ -2457,6 +2493,15 @@ void Kernel<CONFIG>::run(const Params& params) {
     }
 
     uint32_t num_ctas = min(total_q * NUM_HEAD_SPLITS, GRID_SHAPE);
+    if constexpr (IS_DECODE && HAVE_Q_O_ROPE_AND_O_CAST && H_Q == 64) {
+        // A single wave has at most one query job per AI Core. Tile the
+        // transpose across heads so more vector cores can participate.
+        if (total_q <= Q_TOKENS_PER_JOB_STEP) {
+            sparse_attn_fwd_split_scale_heads_kernel<Kernel<CONFIG>><<<num_ctas, 0, params.stream>>>(params, aux_params);
+            KU_ACLRT_CHECK_NPU(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
+            return;
+        }
+    }
     sparse_attn_fwd_kernel<Kernel<CONFIG>><<<num_ctas, 0, params.stream>>>(params, aux_params);
     KU_ACLRT_CHECK_NPU(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
 }
