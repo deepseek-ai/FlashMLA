@@ -1212,6 +1212,7 @@ __simd_vf__ void Kernel<CONFIG>::get_final_output_vf_with_cast_and_rope_stage2(_
 
 
 template<Config CONFIG>
+template<bool SplitScaleHeads>
 __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params) {
     AscendC::InitSocState();
 
@@ -2029,9 +2030,26 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 total_q = (uint32_t)params.s_q;
             }
+            constexpr uint32_t tokens_per_tile = NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+            // Each fragment contributes four scale bytes per head. Eight heads
+            // form one aligned 32-byte block in the scratch layout.
+            constexpr uint32_t heads_per_tile = SplitScaleHeads ? 8 : H_Q;
+            constexpr uint32_t head_tiles = H_Q / heads_per_tile;
+            uint32_t aiv_idx = get_block_idx() * NUM_VEC_CORE_PER_AI_CORE + get_subblockid();
+            uint32_t work_start = aiv_idx * tokens_per_tile;
+            uint32_t work_end = total_q;
+            uint32_t work_stride = params.num_sm * NUM_VEC_CORE_PER_AI_CORE * tokens_per_tile;
+            if constexpr (SplitScaleHeads) {
+                uint32_t token_tiles = (total_q + tokens_per_tile - 1) / tokens_per_tile;
+                work_start = aiv_idx;
+                work_end = token_tiles * head_tiles;
+                work_stride = total_q * NUM_HEAD_SPLITS * NUM_VEC_CORE_PER_AI_CORE;
+            }
             #pragma unroll 1
-            for (uint32_t s_q_idx = (get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE; s_q_idx < total_q; s_q_idx += params.num_sm * NUM_VEC_CORE_PER_AI_CORE * NUM_Q_TOKENS_PER_SF_TRANSPOSE) {
-                uint32_t num_tokens = min(NUM_Q_TOKENS_PER_SF_TRANSPOSE, total_q - s_q_idx);
+            for (uint32_t work = work_start; work < work_end; work += work_stride) {
+                uint32_t s_q_idx = SplitScaleHeads ? work / head_tiles * tokens_per_tile : work;
+                uint32_t first_head = SplitScaleHeads ? work % head_tiles * heads_per_tile : 0;
+                uint32_t num_tokens = min(tokens_per_tile, total_q - s_q_idx);
 
                 uint32_t cur_buf_idx = nxt_buf_idx;
                 plus_one_and_mod<NUM_SF_TRANSPOSE_BUFS>(nxt_buf_idx);
@@ -2039,17 +2057,20 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 get_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
                 asc_ndim_copy_gm2ub(
                     (__ubuf__ uint16_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    (__gm__ uint16_t*)(params.out_sf_scratchpad + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN)),
-                    2, H_Q, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
+                    (__gm__ uint16_t*)(params.out_sf_scratchpad
+                        + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN) + first_head * 4),
+                    2, heads_per_tile, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
                     0, 0, true, asc_load_l2_cache_mode::NOTALLOC_CLEAN
                 );
                 rls_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
 
                 get_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
                 asc_copy_ub2gm_align(
-                    (__gm__ uint8_t*)(params.out_sf) + s_q_idx * sizeof(uint16_t),
+                    (__gm__ uint8_t*)(params.out_sf)
+                        + ((uint64_t)first_head * (NUM_SCALES_PER_TOKEN / 2) * params.stride_out_sf_head_dim
+                           + s_q_idx) * sizeof(uint16_t),
                     (__ubuf__ uint8_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    H_Q * NUM_SCALES_PER_TOKEN / 4 * 2,
+                    heads_per_tile * NUM_SCALES_PER_TOKEN / 2,
                     num_tokens * sizeof(uint16_t),
                     asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
                     params.stride_out_sf_head_dim * sizeof(uint16_t),
@@ -2416,6 +2437,12 @@ __global__ __mix__(1, 2) void sparse_attn_fwd_kernel(const typename Kernel::Para
     Kernel::sparse_attn_fwd_kernel_devfunc(params, aux_params);
 }
 
+template<typename Kernel>
+__global__ __mix__(1, 2) void sparse_attn_fwd_split_scale_heads_kernel(
+    const typename Kernel::Params params, const typename Kernel::AuxParams aux_params) {
+    Kernel::template sparse_attn_fwd_kernel_devfunc<true>(params, aux_params);
+}
+
 inline uint32_t min(uint32_t x, uint32_t y) {
     return x < y ? x : y;
 }
@@ -2457,6 +2484,15 @@ void Kernel<CONFIG>::run(const Params& params) {
     }
 
     uint32_t num_ctas = min(total_q * NUM_HEAD_SPLITS, GRID_SHAPE);
+    if constexpr (IS_DECODE && HAVE_Q_O_ROPE_AND_O_CAST && H_Q == 64) {
+        // A single wave has at most one query job per AI Core. Tile the
+        // transpose across heads so more vector cores can participate.
+        if (total_q <= Q_TOKENS_PER_JOB_STEP) {
+            sparse_attn_fwd_split_scale_heads_kernel<Kernel<CONFIG>><<<num_ctas, 0, params.stream>>>(params, aux_params);
+            KU_ACLRT_CHECK_NPU(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
+            return;
+        }
+    }
     sparse_attn_fwd_kernel<Kernel<CONFIG>><<<num_ctas, 0, params.stream>>>(params, aux_params);
     KU_ACLRT_CHECK_NPU(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
 }
