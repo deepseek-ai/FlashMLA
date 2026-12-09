@@ -2030,48 +2030,57 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 total_q = (uint32_t)params.s_q;
             }
-            constexpr uint32_t tokens_per_tile = NUM_Q_TOKENS_PER_SF_TRANSPOSE;
-            // Each fragment contributes four scale bytes per head. Eight heads
-            // form one aligned 32-byte block in the scratch layout.
+            constexpr uint32_t query_rows_per_tile = NUM_Q_TOKENS_PER_SF_TRANSPOSE;
+            // Scratch layout: [query row][fragment][head][scale byte].
+            constexpr uint32_t scale_bytes_per_head_fragment = 4;
+            // The output stores two scale bytes per uint16_t column.
+            constexpr uint32_t scale_pairs_per_head = NUM_SCALES_PER_TOKEN / 2;
+            // Eight heads form one aligned 32-byte block per fragment.
             constexpr uint32_t heads_per_tile = SplitScaleHeads ? 8 : H_Q;
             constexpr uint32_t head_tiles = H_Q / heads_per_tile;
-            uint32_t aiv_idx = get_block_idx() * NUM_VEC_CORE_PER_AI_CORE + get_subblockid();
-            uint32_t work_start = aiv_idx * tokens_per_tile;
+            const uint32_t vector_core_idx = get_block_idx() * NUM_VEC_CORE_PER_AI_CORE + get_subblockid();
+
+            // The row-only path walks query row offsets. The split path walks
+            // flattened (query tile, head tile) indices instead.
+            uint32_t work_start = vector_core_idx * query_rows_per_tile;
             uint32_t work_end = total_q;
-            uint32_t work_stride = params.num_sm * NUM_VEC_CORE_PER_AI_CORE * tokens_per_tile;
+            uint32_t work_stride = params.num_sm * NUM_VEC_CORE_PER_AI_CORE * query_rows_per_tile;
             if constexpr (SplitScaleHeads) {
-                uint32_t token_tiles = (total_q + tokens_per_tile - 1) / tokens_per_tile;
-                work_start = aiv_idx;
-                work_end = token_tiles * head_tiles;
+                const uint32_t query_tiles = (total_q + query_rows_per_tile - 1) / query_rows_per_tile;
+                work_start = vector_core_idx;
+                work_end = query_tiles * head_tiles;
+                // The single-wave dispatch launches total_q * NUM_HEAD_SPLITS AI cores.
                 work_stride = total_q * NUM_HEAD_SPLITS * NUM_VEC_CORE_PER_AI_CORE;
             }
             #pragma unroll 1
             for (uint32_t work = work_start; work < work_end; work += work_stride) {
-                uint32_t s_q_idx = SplitScaleHeads ? work / head_tiles * tokens_per_tile : work;
-                uint32_t first_head = SplitScaleHeads ? work % head_tiles * heads_per_tile : 0;
-                uint32_t num_tokens = min(tokens_per_tile, total_q - s_q_idx);
+                const uint32_t first_query_row = SplitScaleHeads ? work / head_tiles * query_rows_per_tile : work;
+                const uint32_t first_head = SplitScaleHeads ? work % head_tiles * heads_per_tile : 0;
+                const uint32_t num_query_rows = min(query_rows_per_tile, total_q - first_query_row);
 
                 uint32_t cur_buf_idx = nxt_buf_idx;
                 plus_one_and_mod<NUM_SF_TRANSPOSE_BUFS>(nxt_buf_idx);
 
                 get_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+                const uint64_t scratch_offset_bytes =
+                    (uint64_t)first_query_row * (H_Q * NUM_SCALES_PER_TOKEN) + first_head * scale_bytes_per_head_fragment;
                 asc_ndim_copy_gm2ub(
                     (__ubuf__ uint16_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    (__gm__ uint16_t*)(params.out_sf_scratchpad
-                        + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN) + first_head * 4),
-                    2, heads_per_tile, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
+                    (__gm__ uint16_t*)(params.out_sf_scratchpad + scratch_offset_bytes),
+                    2, heads_per_tile, NUM_SCALES_PER_TOKEN / scale_bytes_per_head_fragment, num_query_rows, 1,
                     0, 0, true, asc_load_l2_cache_mode::NOTALLOC_CLEAN
                 );
                 rls_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
 
                 get_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+                // Output layout: [head][scale pair][query row], with a padded column stride.
+                const uint64_t output_offset_pairs =
+                    (uint64_t)first_head * scale_pairs_per_head * params.stride_out_sf_head_dim + first_query_row;
                 asc_copy_ub2gm_align(
-                    (__gm__ uint8_t*)(params.out_sf)
-                        + ((uint64_t)first_head * (NUM_SCALES_PER_TOKEN / 2) * params.stride_out_sf_head_dim
-                           + s_q_idx) * sizeof(uint16_t),
+                    (__gm__ uint8_t*)(params.out_sf) + output_offset_pairs * sizeof(uint16_t),
                     (__ubuf__ uint8_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
-                    heads_per_tile * NUM_SCALES_PER_TOKEN / 2,
-                    num_tokens * sizeof(uint16_t),
+                    heads_per_tile * scale_pairs_per_head,
+                    num_query_rows * sizeof(uint16_t),
                     asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
                     params.stride_out_sf_head_dim * sizeof(uint16_t),
                     NUM_Q_TOKENS_PER_SF_TRANSPOSE * sizeof(uint16_t)
