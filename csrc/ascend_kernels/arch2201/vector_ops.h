@@ -156,42 +156,57 @@ __aicore__ inline void gather(
     state.Run(kv, indices, lengths, extra_kv, extra_indices, extra_lengths, gathered, mask, queries, tokens, topk, extra_tokens, extra_topk, query_first, queries_per_batch, page_size, page_stride, token_stride, extra_page_size, extra_page_stride, extra_token_stride, index_stride, extra_index_stride, lane, lanes);
 }
 
-template <uint32_t TOPK>
+template <uint32_t TOPK, bool PREFETCH_HALF = false, typename OutT = bfloat16_t>
 struct SoftmaxState {
+    static_assert(TOPK > 0, "TOPK must be positive");
+    static_assert(TOPK % 64 == 0, "TOPK must be a multiple of 64");
     static constexpr uint32_t MASK_STRIDE = TOPK + 8;
-    static constexpr uint32_t ROWS = TOPK == 640 ? 32 : (TOPK < 640 ? 8 : 8192 / TOPK);
+    // Keep ROWS a power-of-two divisor of 64 so a row group never spans queries.
+    static constexpr uint32_t MAX_ROWS = 8192 / TOPK;
+    static constexpr uint32_t ROWS = TOPK == 640 ? 32 :
+        (TOPK < 640 ? 8 : (MAX_ROWS >= 8 ? 8 : (MAX_ROWS >= 4 ? 4 : (MAX_ROWS >= 2 ? 2 : 1))));
     static constexpr uint32_t META_ROWS = ROWS < 8 ? 8 : ROWS;
     static constexpr uint32_t PROB_ELEMENTS = (TOPK == 640 ? 8 : ROWS) * TOPK;
     static constexpr uint32_t ELEMENTS = ROWS * TOPK;
+    // The 640-column FP32 basic-block softmax splits its 32-row tile into
+    // two 16-row groups; 6 KiB covers that tiling. Other TOPK use the
+    // manual 64-element reduction, which needs one 64-float row per softmax row.
+    static constexpr uint32_t PREFETCH_SCRATCH_BYTES =
+        TOPK == 640 ? 6144 : ROWS * 64 * sizeof(float);
+    static constexpr uint32_t SCRATCH_BYTES =
+        PREFETCH_HALF ? PREFETCH_SCRATCH_BYTES : ELEMENTS * sizeof(float);
 
     TBuf<TPosition::VECCALC> score_buffer, mask_buffer, exp_buffer, reduction_buffer,
         reduced_buffer, maxima_buffer, max_buffer, sum_buffer, sink_buffer, lse_buffer, prob_buffer;
 
     template <typename Allocator>
     __aicore__ inline void Init(Allocator& pipe) {
-        pipe.InitBuffer(score_buffer, ELEMENTS * sizeof(float));
+        pipe.InitBuffer(score_buffer, (PREFETCH_HALF ? 2 : 1) * ELEMENTS * sizeof(float));
         pipe.InitBuffer(mask_buffer, TOPK * sizeof(float));
-        if constexpr (TOPK != 640) pipe.InitBuffer(exp_buffer, ELEMENTS * sizeof(float));
-        pipe.InitBuffer(reduction_buffer, ELEMENTS * sizeof(float));
+        // The prefetch path computes exp in place in the score buffer.
+        if constexpr (TOPK != 640 && !PREFETCH_HALF) {
+            pipe.InitBuffer(exp_buffer, ELEMENTS * sizeof(float));
+        }
+        pipe.InitBuffer(reduction_buffer, SCRATCH_BYTES);
         pipe.InitBuffer(reduced_buffer, META_ROWS * sizeof(float));
         pipe.InitBuffer(maxima_buffer, META_ROWS * sizeof(float));
         pipe.InitBuffer(max_buffer, META_ROWS * 8 * sizeof(float));
         pipe.InitBuffer(sum_buffer, META_ROWS * 8 * sizeof(float));
         pipe.InitBuffer(sink_buffer, META_ROWS * sizeof(float));
         pipe.InitBuffer(lse_buffer, META_ROWS * sizeof(float));
-        pipe.InitBuffer(prob_buffer, 2 * PROB_ELEMENTS * sizeof(bfloat16_t));
+        pipe.InitBuffer(prob_buffer, 2 * PROB_ELEMENTS * sizeof(OutT));
     }
 
     __aicore__ inline void Run(
         __gm__ float* logits, __gm__ float* mask, __gm__ float* sink,
-        __gm__ bfloat16_t* probabilities, __gm__ bfloat16_t* residual,
+        __gm__ OutT* probabilities, __gm__ bfloat16_t* residual,
         __gm__ float* maxima, __gm__ float* lse,
         uint32_t queries, uint32_t heads, float scale, uint32_t lane, uint32_t lanes,
         bool partitioned_validity = false, bool half_output = false) {
         auto score = score_buffer.Get<float>();
         auto row_mask = mask_buffer.Get<float>();
         auto exp_values = score;
-        if constexpr (TOPK != 640) exp_values = exp_buffer.Get<float>();
+        if constexpr (TOPK != 640 && !PREFETCH_HALF) exp_values = exp_buffer.Get<float>();
         auto scratch = reduction_buffer.Get<float>();
         auto reduced = reduced_buffer.Get<float>();
         auto max_values = maxima_buffer.Get<float>();
@@ -199,28 +214,43 @@ struct SoftmaxState {
         auto sum_broadcast = sum_buffer.Get<float>();
         auto sink_values = sink_buffer.Get<float>();
         auto lse_values = lse_buffer.Get<float>();
-        auto prob = prob_buffer.Get<bfloat16_t>();
+        auto prob = prob_buffer.Get<OutT>();
         auto low_prob = prob[PROB_ELEMENTS];
         GlobalTensor<float> sg, mg, sinkg, maxg, lseg;
         GlobalTensor<bfloat16_t> pg, rg;
-        GlobalTensor<float16_t> hg;
+        GlobalTensor<OutT> hg;
         sg.SetGlobalBuffer(logits);
         mg.SetGlobalBuffer(mask);
         sinkg.SetGlobalBuffer(sink);
         maxg.SetGlobalBuffer(maxima);
         lseg.SetGlobalBuffer(lse);
-        pg.SetGlobalBuffer(probabilities);
+        pg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(probabilities));
+        if constexpr (PREFETCH_HALF) half_output = true;
         if (!half_output) rg.SetGlobalBuffer(residual);
-        if (half_output) hg.SetGlobalBuffer(reinterpret_cast<__gm__ float16_t*>(probabilities));
+        if (half_output) hg.SetGlobalBuffer(probabilities);
         // The FP16 P path leaves the last stores of a row group in flight
         // across the group boundary.  Drain them just before the next group
         // first overwrites the P buffer so the store tail overlaps the next
         // group's score load and softmax arithmetic.
         bool pending_half_stores = false;
+        uint32_t group = 0;
+        [[maybe_unused]] uint32_t last_query = ~uint32_t{0};
+        if constexpr (PREFETCH_HALF) {
+            if (lane * ROWS < queries * heads) {
+                sync_scalar<HardEvent::V_MTE2>();
+                DataCopy(score, sg[static_cast<uint64_t>(lane * ROWS) * TOPK], ELEMENTS);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
+            }
+        }
         for (uint32_t first_row = lane * ROWS; first_row < queries * heads;
-             first_row += lanes * ROWS) {
+             first_row += lanes * ROWS, ++group) {
+            if constexpr (PREFETCH_HALF) {
+                score = score_buffer.Get<float>()[(group % 2) * ELEMENTS];
+                exp_values = score;
+            }
             const uint64_t offset = static_cast<uint64_t>(first_row) * TOPK;
-            const uint64_t mask_offset = static_cast<uint64_t>(first_row / heads) * MASK_STRIDE;
+            const uint32_t query = first_row / heads;
+            const uint64_t mask_offset = static_cast<uint64_t>(query) * MASK_STRIDE;
             // The fused schedule reuses this address for successive queries.
             // A scalar GM load must not reuse a prior query's cached validity bit.
             DataCacheCleanAndInvalid<float, CacheLine::SINGLE_CACHE_LINE>(mg[mask_offset + TOPK]);
@@ -243,10 +273,31 @@ struct SoftmaxState {
             // group of the preceding Run can still have Vector reads in flight
             // when the next MTE2 load is issued.  Wait on that dependency
             // unconditionally; a PIPE_ALL fence would serialize every pipe.
-            sync_scalar<HardEvent::V_MTE2>();
-            DataCopy(score, sg[offset], ELEMENTS);
-            if (!full) DataCopy(row_mask, mg[mask_offset], TOPK);
-            sync_scalar<HardEvent::MTE2_V>();
+            if constexpr (PREFETCH_HALF) {
+                WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(EVENT_ID6 + group % 2));
+                // Reload when the row group crosses into a new query. Within
+                // one query all head groups share the same validity mask.
+                // Supported heads (64/128) are multiples of ROWS, so a group
+                // never spans two queries.
+                if (query != last_query && !full) {
+                    DataCopy(row_mask, mg[mask_offset], TOPK);
+                    sync_scalar<HardEvent::MTE2_V>();
+                }
+                last_query = query;
+                const uint32_t next = first_row + lanes * ROWS;
+                if (next < queries * heads) {
+                    const auto event = static_cast<event_t>(EVENT_ID6 + (group + 1) % 2);
+                    if (group >= 1) WaitFlag<HardEvent::V_MTE2>(event);
+                    DataCopy(score_buffer.Get<float>()[((group + 1) % 2) * ELEMENTS],
+                             sg[static_cast<uint64_t>(next) * TOPK], ELEMENTS);
+                    SetFlag<HardEvent::MTE2_V>(event);
+                }
+            } else {
+                sync_scalar<HardEvent::V_MTE2>();
+                DataCopy(score, sg[offset], ELEMENTS);
+                if (!full) DataCopy(row_mask, mg[mask_offset], TOPK);
+                sync_scalar<HardEvent::MTE2_V>();
+            }
             Muls(score, score, scale, ELEMENTS);
             if constexpr (TOPK == 640) {
                 // Repeat across heads: ten Vector instructions apply the mask
@@ -268,7 +319,7 @@ struct SoftmaxState {
                 } else {
                     constexpr SoftMaxShapeInfo shape{ROWS, TOPK, ROWS, TOPK};
                     constexpr auto tiling = SoftMaxFlashV2TilingFunc(
-                        shape, sizeof(float), sizeof(float), ELEMENTS * sizeof(float), false, true);
+                        shape, sizeof(float), sizeof(float), SCRATCH_BYTES, false, true);
                     static constexpr SoftmaxConfig config{
                         false, 0, 0, SoftmaxMode::SOFTMAX_OUTPUT_WITHOUT_BRC};
                     SoftmaxFlashV2<float, false, true, true, false, config>(
@@ -362,12 +413,12 @@ struct SoftmaxState {
                 // Double-buffer the FP16 P stores.  The prob buffer already
                 // has room for two PROB_ELEMENTS chunks; use one event per
                 // half so Cast(chunk+1) overlaps DataCopy(chunk).
-                auto half_prob = prob.ReinterpretCast<float16_t>();
-                constexpr uint32_t CHUNKS = ELEMENTS / PROB_ELEMENTS;
+                auto half_prob = prob;
                 // EVENT_ID0 is used by sync_scalar(); keep the P-store
                 // events on free slots so the two never alias.
                 constexpr event_t EV0 = EVENT_ID4;
                 constexpr event_t EV1 = EVENT_ID5;
+                constexpr uint32_t CHUNKS = ELEMENTS / PROB_ELEMENTS;
                 if (pending_half_stores) {
                     WaitFlag<HardEvent::MTE3_V>(EV0);
                     if constexpr (CHUNKS > 1) WaitFlag<HardEvent::MTE3_V>(EV1);
@@ -388,23 +439,32 @@ struct SoftmaxState {
                              RoundMode::CAST_RINT, PROB_ELEMENTS);
                     }
                 }
+                if constexpr (PREFETCH_HALF) {
+                    if (first_row + 2 * lanes * ROWS < queries * heads) {
+                        SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID6 + group % 2));
+                    }
+                }
                 pending_half_stores = true;
                 continue;
             }
-            for (uint32_t first = 0; first < ELEMENTS; first += PROB_ELEMENTS) {
-                Cast(prob, exp_values[first], RoundMode::CAST_RINT, PROB_ELEMENTS);
-                PipeBarrier<PIPE_V>();
-                // Retain a second BF16 component for small/cancelling outputs.
-                Cast(scratch, prob, RoundMode::CAST_NONE, PROB_ELEMENTS);
-                PipeBarrier<PIPE_V>();
-                Sub(scratch, exp_values[first], scratch, PROB_ELEMENTS);
-                PipeBarrier<PIPE_V>();
-                Cast(low_prob, scratch, RoundMode::CAST_RINT, PROB_ELEMENTS);
-                PipeBarrier<PIPE_ALL>();
-                // Separate high/low buffers stay intact until both stores drain.
-                DataCopy(pg[offset + first], prob, PROB_ELEMENTS);
-                DataCopy(rg[offset + first], low_prob, PROB_ELEMENTS);
-                PipeBarrier<PIPE_ALL>();
+            if constexpr (!PREFETCH_HALF) {
+                for (uint32_t first = 0; first < ELEMENTS; first += PROB_ELEMENTS) {
+                    Cast(prob, exp_values[first], RoundMode::CAST_RINT, PROB_ELEMENTS);
+                    PipeBarrier<PIPE_V>();
+                    // Retain a second BF16 component for small/cancelling outputs.
+                    Cast(scratch, prob, RoundMode::CAST_NONE, PROB_ELEMENTS);
+                    PipeBarrier<PIPE_V>();
+                    Sub(scratch, exp_values[first], scratch, PROB_ELEMENTS);
+                    PipeBarrier<PIPE_V>();
+                    Cast(low_prob, scratch, RoundMode::CAST_RINT, PROB_ELEMENTS);
+                    PipeBarrier<PIPE_ALL>();
+                    // Separate high/low buffers stay intact until both stores drain.
+                    auto bf_prob = prob.template ReinterpretCast<bfloat16_t>();
+                    auto bf_low_prob = low_prob.template ReinterpretCast<bfloat16_t>();
+                    DataCopy(pg[offset + first], bf_prob, PROB_ELEMENTS);
+                    DataCopy(rg[offset + first], bf_low_prob, PROB_ELEMENTS);
+                    PipeBarrier<PIPE_ALL>();
+                }
             }
         }
         if (half_output && pending_half_stores) {
@@ -414,10 +474,16 @@ struct SoftmaxState {
             WaitFlag<HardEvent::MTE3_V>(EV0);
             if constexpr (CHUNKS > 1) WaitFlag<HardEvent::MTE3_V>(EV1);
         }
+        if constexpr (PREFETCH_HALF) {
+            // The next gather reuses this UB arena. Its first index DMA
+            // overlaps the second logits slot, so retire Vector reads before
+            // that DMA can start, not just before the next softmax load.
+            sync_scalar<HardEvent::V_MTE2>();
+        }
     }
 };
 
-template <uint32_t TOPK>
+template <uint32_t TOPK, bool PREFETCH_HALF = false>
 __aicore__ inline void softmax(
     __gm__ float* logits, __gm__ float* mask, __gm__ float* sink,
     __gm__ bfloat16_t* probabilities, __gm__ bfloat16_t* residual,
@@ -425,7 +491,7 @@ __aicore__ inline void softmax(
     uint32_t queries, uint32_t heads, float scale, uint32_t lane, uint32_t lanes,
     bool partitioned_validity = false, bool half_output = false) {
     TPipe pipe;
-    SoftmaxState<TOPK> state;
+    SoftmaxState<TOPK, PREFETCH_HALF> state;
     state.Init(pipe);
     state.Run(logits, mask, sink, probabilities, residual, maxima, lse, queries,
               heads, scale, lane, lanes, partitioned_validity, half_output);
@@ -520,6 +586,9 @@ struct PackQState {
         GlobalTensor<bfloat16_t> ig;
         GlobalTensor<float16_t> hg;
         ig.SetGlobalBuffer(input);
+        // Q is streamed once (512 MiB per call); keep it out of L2 so the
+        // gathered KV panels and kv_half stay resident.
+        ig.template SetL2CacheHint<CacheRwMode::READ>(CacheMode::CACHE_MODE_DISABLE);
         hg.SetGlobalBuffer(reinterpret_cast<__gm__ float16_t*>(output));
         constexpr event_t LOAD_EV = EVENT_ID2;
         constexpr event_t STORE_EV0 = EVENT_ID3;
@@ -620,6 +689,91 @@ struct PackQState {
             }
             PipeBarrier<PIPE_ALL>();
         }
+    }
+};
+
+// BF16 direct-MMA variant: the source and destination are already BF16, so
+// the pack stage only performs the ND -> NZ transpose and skips the
+// BF16 -> FP32 -> FP16 conversion.
+struct PackQBf16State {
+    static constexpr uint32_t ROWS = 32;
+
+    TBuf<TPosition::VECCALC> buffer, nz_buffer;
+
+    template <typename Allocator>
+    __aicore__ inline void Init(Allocator& pipe) {
+        pipe.InitBuffer(buffer, 2 * ROWS * DIM * sizeof(bfloat16_t));
+        pipe.InitBuffer(nz_buffer, 2 * (ROWS + 1) * DIM * sizeof(bfloat16_t));
+    }
+
+    template <uint32_t R>
+    __aicore__ inline void LoadTile(
+        LocalTensor<bfloat16_t> tile, GlobalTensor<bfloat16_t>& ig,
+        uint32_t first, uint32_t heads, uint64_t query_stride, uint64_t head_stride) {
+        const uint64_t source = (first / heads) * query_stride +
+                                (first % heads) * head_stride;
+        const uint64_t gap_blocks = (head_stride - DIM) / 16;
+        if (gap_blocks <= 65535) {
+            DataCopy(tile, ig[source], DataCopyParams{
+                R, DIM / 16, static_cast<uint16_t>(gap_blocks), 0});
+        } else {
+            for (uint32_t row = 0; row < R; ++row) {
+                DataCopy(tile[row * DIM], ig[source + row * head_stride], DIM);
+            }
+        }
+    }
+
+    __aicore__ inline void Run(
+        __gm__ bfloat16_t* input, __gm__ bfloat16_t* output,
+        uint32_t queries, uint32_t heads, uint64_t query_stride, uint64_t head_stride,
+        uint32_t lane, uint32_t lanes) {
+        constexpr uint32_t R = ROWS;
+        auto tiles = buffer.Get<bfloat16_t>();
+        auto nz_tiles = nz_buffer.Get<bfloat16_t>();
+        GlobalTensor<bfloat16_t> ig, og;
+        ig.SetGlobalBuffer(input);
+        ig.template SetL2CacheHint<CacheRwMode::READ>(CacheMode::CACHE_MODE_DISABLE);
+        og.SetGlobalBuffer(output);
+        constexpr event_t LOAD_EV = EVENT_ID2;
+        constexpr event_t STORE_EV0 = EVENT_ID3;
+        constexpr event_t STORE_EV1 = EVENT_ID4;
+        uint32_t count = 0;
+        for (uint32_t first = lane * R; first < queries * heads; first += lanes * R) {
+            ++count;
+        }
+        if (!count) return;
+        uint32_t first = lane * R;
+        LoadTile<R>(tiles, ig, first, heads, query_stride, head_stride);
+        SetFlag<HardEvent::MTE2_V>(LOAD_EV);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t slot = i & 1;
+            auto tile = tiles[slot * R * DIM];
+            auto nz = nz_tiles[slot * (R + 1) * DIM];
+            WaitFlag<HardEvent::MTE2_V>(LOAD_EV);
+            if (i + 1 < count) {
+                sync_scalar<HardEvent::V_MTE2>();
+                LoadTile<R>(tiles[(1 - slot) * R * DIM], ig, first + lanes * R,
+                            heads, query_stride, head_stride);
+                SetFlag<HardEvent::MTE2_V>(LOAD_EV);
+            }
+            if (i >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(slot ? STORE_EV1 : STORE_EV0);
+            }
+            for (uint32_t chunk = 0; chunk < DIM / 128; ++chunk) {
+                Copy(nz[chunk * 8 * (R + 1) * 16], tile[chunk * 128],
+                     uint64_t{128}, R,
+                     CopyRepeatParams{R + 1, 1, 1, DIM / 16});
+            }
+            sync_scalar<HardEvent::V_MTE3>();
+            DataCopy(og[static_cast<uint64_t>(first) * 16], nz,
+                     DataCopyParams{DIM / 16, R, 1,
+                                    static_cast<uint16_t>(heads - R)});
+            SetFlag<HardEvent::MTE3_V>(slot ? STORE_EV1 : STORE_EV0);
+            first += lanes * R;
+        }
+        WaitFlag<HardEvent::MTE3_V>(STORE_EV0);
+        if (count >= 2) WaitFlag<HardEvent::MTE3_V>(STORE_EV1);
+        sync_scalar<HardEvent::V_MTE2>();
     }
 };
 

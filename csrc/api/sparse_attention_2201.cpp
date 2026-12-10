@@ -124,18 +124,16 @@ std::vector<Tensor> run_attention(
     Tensor lse = torch::stable::new_empty(q, {queries, heads}, ScalarType::Float);
     if (queries == 0) return {out, maxima, lse};
     if (!paged && !extra_kv && topk == 640) {
-        // Every block participates in the one-time KV conversion barrier, so
-        // launch the full wave even for short prefills.
+        // Full 24-block wave: the per-query pipeline is tuned for it.
         const uint32_t blocks = 24;
-        const int64_t workspace_size = flash_mla_2201_prefill_workspace_bytes(heads, blocks, tokens);
+        const int64_t workspace_size = flash_mla_2201_prefill_workspace_bytes(heads, blocks);
         Tensor workspace = torch::stable::new_empty(q, {workspace_size}, ScalarType::Byte);
-        void* kv_half = workspace.data_ptr();
-        void* per_core_workspace = offset(kv_half, flash_mla_2201_prefill_kv_half_bytes(tokens));
+        void* per_core_workspace = workspace.data_ptr();
         check_launch(flash_mla_2201_prefill_fused(
             q.data_ptr(), kv.data_ptr(), indices.data_ptr(),
             topk_length ? topk_length->data_ptr() : nullptr,
             attn_sink ? attn_sink->data_ptr() : nullptr,
-            out.data_ptr(), maxima.data_ptr(), lse.data_ptr(), per_core_workspace, kv_half,
+            out.data_ptr(), maxima.data_ptr(), lse.data_ptr(), per_core_workspace,
             queries, tokens, heads, sm_scale, q.stride(0), q.stride(1),
             main_layout.token_stride, indices.stride(0), blocks, get_current_stream()), "fused prefill");
         return {out, maxima, lse};
