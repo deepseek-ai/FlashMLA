@@ -69,17 +69,19 @@ __global__ void permute_wv_proj_kernel(__grid_constant__ const Params params) {
         *((uint8_t*)(params.scale_factors_permuted + wv_group_idx * params.stride_scale_factors_permuted_dim0 + row_idx + (output_sf_idx_in_row / 4) * params.stride_scale_factors_permuted_dim2) + output_sf_idx_in_row % 4) = cur_sf;
     }
 
-    // Wait for the row to be ready, and permute the row
+    // Wait for the row to be ready, and permute the row in 16B steps with a diagonal
+    // traversal across (head_idx, head_dim_chunk_idx) to avoid LDS.128 / STS.128 bank conflicts.
     bar.wait(0);
-    for (uint32_t i = threadIdx.x; i < params.wv_group_size * (D_O / CHUNK_SIZE); i += 32) {
-        fp8_e4m3 data[CHUNK_SIZE];
-        *(__int128_t*)(data +  0) = ku::ld_shared(row_buf + i * CHUNK_SIZE);
-        *(__int128_t*)(data + 16) = ku::ld_shared(row_buf + i * CHUNK_SIZE + 16);
-        uint32_t head_idx = i / (D_O / CHUNK_SIZE);
-        uint32_t head_dim_chunk_idx = i % (D_O / CHUNK_SIZE);
-        uint32_t chunk_idx_in_permuted_row = head_dim_chunk_idx * params.wv_group_size + head_idx;
-        ku::st_shared(permuted_row_buf + chunk_idx_in_permuted_row * CHUNK_SIZE +  0, *(__int128_t*)(data +  0));
-        ku::st_shared(permuted_row_buf + chunk_idx_in_permuted_row * CHUNK_SIZE + 16, *(__int128_t*)(data + 16));
+    constexpr uint32_t NUM_CHUNKS_PER_HEAD = D_O / CHUNK_SIZE;
+    for (uint32_t j = threadIdx.x; j < row_size / 16; j += 32) {
+        uint32_t c = j >> 1;
+        uint32_t half = j & 1;
+        uint32_t head_idx = c % params.wv_group_size;
+        uint32_t head_dim_chunk_idx = ((c / params.wv_group_size) + head_idx) & (NUM_CHUNKS_PER_HEAD - 1);
+        uint32_t src_chunk = head_idx * NUM_CHUNKS_PER_HEAD + head_dim_chunk_idx;
+        uint32_t dst_chunk = head_dim_chunk_idx * params.wv_group_size + head_idx;
+        __int128_t val = ku::ld_shared(row_buf + src_chunk * CHUNK_SIZE + half * 16);
+        ku::st_shared(permuted_row_buf + dst_chunk * CHUNK_SIZE + half * 16, val);
     }
 
     // Store the row
