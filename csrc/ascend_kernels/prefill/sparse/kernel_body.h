@@ -1264,7 +1264,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         } else {
             total_q = (uint32_t)params.s_q;
         }
-        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP;
+        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + (uint32_t)params.num_sm / NUM_HEAD_SPLITS;
         if (nxt_s_q_idx >= total_q) {
             return OuterLoopArgs {
                 cur_job.job_idx + 1,
@@ -1285,7 +1285,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         } else {
             total_q = (uint32_t)params.s_q;
         }
-        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP;
+        uint32_t nxt_s_q_idx = cur_job.batch_or_s_q_idx + (uint32_t)params.num_sm / NUM_HEAD_SPLITS;
         return nxt_s_q_idx < total_q;
     };
 
@@ -1434,8 +1434,9 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 uint32_t token_position = params.token_positions[args.batch_or_s_q_idx];
                 uint32_t rope_buf_idx = cur_run_fetch_rope_cos_sin_buf_idx;
                 plus_one_and_mod<NUM_ROPE_COS_SIN_BUFS>(cur_run_fetch_rope_cos_sin_buf_idx);
-                if (args.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP < params.s_q)
-                    asc_datacache_preload((__gm__ uint64_t *)(params.token_positions + args.batch_or_s_q_idx), Q_TOKENS_PER_JOB_STEP * sizeof(int32_t));
+                uint32_t q_tokens_per_job_step = (uint32_t)params.num_sm / NUM_HEAD_SPLITS;
+                if (args.batch_or_s_q_idx + q_tokens_per_job_step < params.s_q)
+                    asc_datacache_preload((__gm__ uint64_t *)(params.token_positions + args.batch_or_s_q_idx), q_tokens_per_job_step * sizeof(int32_t));
 
                 wait_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
                 asc_copy_gm2ub(
@@ -2427,7 +2428,8 @@ void Kernel<CONFIG>::run(const Params& params) {
     }
     KU_ASSERT_NPU(params.h_q == H_Q, "dispatch failure");
     KU_ASSERT_NPU(params.topk % B_TOPK == 0, "topk must be a multiple of B_TOPK (%d)", B_TOPK);
-    KU_ASSERT_NPU(params.num_sm == GRID_SHAPE, "The number of AI Cores does not match expected: %d", params.num_sm);
+    KU_ASSERT_NPU(params.num_sm > 0 && params.num_sm % NUM_HEAD_SPLITS == 0,
+                  "The number of AI Cores (%d) must be positive and divisible by %d", params.num_sm, NUM_HEAD_SPLITS);
     if constexpr (!IS_DECODE) { 
         KU_ASSERT_NPU(params.stride_kv_s_kv == D_QK, "kv must be contiguous");
     }
@@ -2456,7 +2458,7 @@ void Kernel<CONFIG>::run(const Params& params) {
         total_q = (uint32_t)params.s_q;
     }
 
-    uint32_t num_ctas = min(total_q * NUM_HEAD_SPLITS, GRID_SHAPE);
+    uint32_t num_ctas = min(total_q * NUM_HEAD_SPLITS, (uint32_t)params.num_sm);
     sparse_attn_fwd_kernel<Kernel<CONFIG>><<<num_ctas, 0, params.stream>>>(params, aux_params);
     KU_ACLRT_CHECK_NPU(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL));
 }
