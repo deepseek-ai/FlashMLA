@@ -159,6 +159,25 @@ def test_flash_attention(b, mean_sq, mean_sk, varlen, h, h_k, d, dv, causal, win
         timer(backward, "bwd")
 
 
+def test_noncontiguous_grad_output():
+    torch.manual_seed(0)
+    inputs = [torch.randn(48, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+              for _ in range(3)]
+    cu = torch.tensor([0, 17, 48], device="cuda", dtype=torch.int32)
+    out, _ = flash_attn_varlen_func(*inputs, cu, cu, 31, 31)
+    sliced = torch.randn(48, 2, 256, device=out.device, dtype=out.dtype)[..., ::2]
+    for grad in (None, sliced):
+        if grad is None:
+            actual = torch.autograd.grad(out.sum(), inputs, retain_graph=True)
+            dense = torch.ones_like(out)
+        else:
+            actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
+            dense = grad.contiguous()
+        expected = torch.autograd.grad(out, inputs, dense, retain_graph=True)
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got, ref, atol=1e-3, rtol=8.01 / 128)
+
+
 if __name__ == "__main__":
     dtype = torch.bfloat16
     torch.set_default_dtype(dtype)
@@ -166,6 +185,8 @@ if __name__ == "__main__":
     torch.set_default_device(device)
     torch.cuda.set_device(device)
     torch.set_float32_matmul_precision("high")
+
+    test_noncontiguous_grad_output()
 
     b = 2
     window = 0
