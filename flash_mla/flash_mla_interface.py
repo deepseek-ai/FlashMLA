@@ -310,6 +310,11 @@ def _flash_attn_varlen_backward(
     if num_qo_heads != num_kv_heads:
         raise ValueError(f"SM100 bwd doesn't support GQA now. num_qo_heads: {num_qo_heads}, num_kv_heads: {num_kv_heads}.")
 
+    # Autograd can expand a scalar gradient (e.g. out.sum()) with zero strides.
+    # CUTLASS requires unit stride only along the head dimension.
+    if do.stride(-1) != 1:
+        do = do.contiguous()
+
     mask_mode_code = 1 if causal else 0
     if softmax_scale is None:
         softmax_scale = head_dim_qk ** (-0.5)
