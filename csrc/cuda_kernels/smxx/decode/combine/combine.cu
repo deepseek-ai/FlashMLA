@@ -71,12 +71,12 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
     KU_TRAP_ONLY_DEVICE_ASSERT(my_num_splits <= MAX_SPLITS);
     
     Tensor gLseAccum = make_tensor(
-        make_gmem_ptr((float*)params.lse_accum + start_split_idx*params.stride_lse_accum_split + s_q_idx*params.stride_lse_accum_s_q + h_block_idx*BLOCK_SIZE_M),
+        make_gmem_ptr((float*)params.lse_accum + (int64_t)start_split_idx*params.stride_lse_accum_split + (int64_t)s_q_idx*params.stride_lse_accum_s_q + h_block_idx*BLOCK_SIZE_M),
         Shape<Int<MAX_SPLITS>, Int<BLOCK_SIZE_M>>{},
         make_stride(params.stride_lse_accum_split, _1{})
     );
     Tensor gLse = make_tensor(
-        make_gmem_ptr((float*)params.lse + batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + h_block_idx*BLOCK_SIZE_M),
+        make_gmem_ptr((float*)params.lse + (int64_t)batch_idx*params.stride_lse_b + (int64_t)s_q_idx*params.stride_lse_s_q + h_block_idx*BLOCK_SIZE_M),
         Shape<Int<BLOCK_SIZE_M>>{},
         Stride<_1>{}
     );
@@ -90,7 +90,7 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
     // Prefetch
     static_assert(HEAD_DIM_V % (32*4) == 0);
     constexpr int ELEMS_PER_THREAD = HEAD_DIM_V / (32*4);
-    float* oaccum_ptr = params.o_accum + start_split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + (h_block_idx*BLOCK_SIZE_M + warp_idx)*params.stride_o_accum_h_q;
+    float* oaccum_ptr = params.o_accum + (int64_t)start_split_idx*params.stride_o_accum_split + (int64_t)s_q_idx*params.stride_o_accum_s_q + (int64_t)(h_block_idx*BLOCK_SIZE_M + warp_idx)*params.stride_o_accum_h_q;
     float4 datas[ELEMS_PER_THREAD];
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
@@ -167,14 +167,14 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
                 result[i].z += lse_scale * datas[i].z;
                 result[i].w += lse_scale * datas[i].w;
                 if (split != my_num_splits-1) {
-                    datas[i] = *(float4*)(oaccum_ptr + (split+1)*params.stride_o_accum_split + lane_idx*4 + i*128);
+                    datas[i] = *(float4*)(oaccum_ptr + (int64_t)(split+1)*params.stride_o_accum_split + lane_idx*4 + i*128);
                 }
             }
             // }
         }
         
         const int h_q_idx = h_block_idx*BLOCK_SIZE_M + warp_idx;
-        bf16* o_ptr = params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + h_q_idx*params.stride_o_h_q;
+        bf16* o_ptr = params.out + (int64_t)batch_idx*params.stride_o_b + (int64_t)s_q_idx*params.stride_o_s_q + (int64_t)h_q_idx*params.stride_o_h_q;
 
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < ELEMS_PER_THREAD; ++i) {

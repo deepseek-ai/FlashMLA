@@ -391,7 +391,7 @@ KernelTemplate<CONFIG>
                         if (smem_row < params.h_q) {    // Don't write padding rows (o_accum only has h_q rows)
                             SM90_BULK_COPY_S2G::copy(
                                 &sO(smem_row, _0{}),
-                                (float*)params.o_accum + args.n_split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + smem_row*params.stride_o_accum_h_q,
+                                (float*)params.o_accum + (int64_t)args.n_split_idx*params.stride_o_accum_split + (int64_t)s_q_idx*params.stride_o_accum_s_q + (int64_t)smem_row*params.stride_o_accum_h_q,
                                 D_V*sizeof(float)
                             );
                         }
