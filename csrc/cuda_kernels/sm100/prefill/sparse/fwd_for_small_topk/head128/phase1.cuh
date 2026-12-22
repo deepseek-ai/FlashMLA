@@ -633,11 +633,13 @@ KernelTemplate<FWD_MODE, MODEL_TYPE, EXTRA_MODEL_TYPE>::sparse_attn_fwd_kernel_d
                         if constexpr (!IS_EXTRA_BLOCK) {
                             return __ldg((int2*)(indices + block_idx*B_TOPK + lane_idx*2));
                         } else {
-                            // `extra_topk` need not be a multiple of B_TOPK, so the last extra block can run past the
-                            // end of `extra_indices`; treat those slots as invalid tokens (cur_idx == -1 below).
+                            // `extra_topk` need not be even or a multiple of B_TOPK, so avoid misaligned `int2` loads
+                            // and out-of-bounds reads past `params.extra_topk`; treat out-of-range slots as invalid (-1).
                             int extra_abs_pos = (block_idx-args.num_orig_kv_blocks)*B_TOPK + lane_idx*2;
                             if (extra_abs_pos >= params.extra_topk) return make_int2(-1, -1);
-                            return __ldg((int2*)(extra_indices + extra_abs_pos));
+                            int idx0 = __ldg(extra_indices + extra_abs_pos);
+                            int idx1 = (extra_abs_pos + 1 < params.extra_topk) ? __ldg(extra_indices + extra_abs_pos + 1) : -1;
+                            return make_int2(idx0, idx1);
                         }
                     };
                     auto process_one_block = [&](int block_idx, int2 my_indices, auto is_extra_block_t) {
