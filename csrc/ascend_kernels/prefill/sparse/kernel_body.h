@@ -7,6 +7,7 @@
 #include <acl/acl.h>
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
+#include <version/asc_devkit_version.h>
 
 #include <kerutils/kerutils_for_ascend_npu.h>
 
@@ -69,16 +70,16 @@ __aicore__ inline void plus_one_and_mod(uint32_t &t) {
 template<pipe_t PIPE>
 __aicore__ inline void cross_core_set_flag_2aiv(uint32_t flag_id) {
     if ASC_IS_AIC {
-        AscendC::CrossCoreSetFlag<4, PIPE>(flag_id);
-        AscendC::CrossCoreSetFlag<4, PIPE>(flag_id + 16);
+        asc_sync_intra_arrive(PIPE, flag_id);
+        asc_sync_intra_arrive(PIPE, flag_id + 16);
     }
 }
 
 template<pipe_t PIPE>
 __aicore__ inline void cross_core_wait_flag_2aiv(uint32_t flag_id) {
     if ASC_IS_AIC {
-        AscendC::CrossCoreWaitFlag<4, PIPE>(flag_id);
-        AscendC::CrossCoreWaitFlag<4, PIPE>(flag_id + 16);
+        asc_sync_intra_wait(PIPE, flag_id);
+        asc_sync_intra_wait(PIPE, flag_id + 16);
     }
 }
 
@@ -155,8 +156,8 @@ __simd_vf__ void Kernel<CONFIG>::process_kv_index_vf(
         vector_bool is_invalid_even, is_invalid_odd;
         asc_ge_scalar(is_invalid_even, *(vector_int32_t*)&rel_offset_even, valid_len, full_mask);
         asc_ge_scalar(is_invalid_odd, *(vector_int32_t*)&rel_offset_odd, valid_len, full_mask);
-        vdup(cur_indices_even, s_kv, is_invalid_even, MODE_MERGING);
-        vdup(cur_indices_odd, s_kv, is_invalid_odd, MODE_MERGING);
+        asc_duplicate_scalar_merge(cur_indices_even, s_kv, is_invalid_even);
+        asc_duplicate_scalar_merge(cur_indices_odd, s_kv, is_invalid_odd);
         valid_len -= (int32_t)NUM_UINT32_IN_VEC*2;
 
         // Resolve smaller & larger indices from odd & even indices
@@ -278,14 +279,9 @@ __simd_vf__ void Kernel<CONFIG>::kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferM
     __ubuf__ bf16* cur_gathered_kv_in_nz_ptr_0 = ub_buf.gathered_kv_in_nz;
     __ubuf__ bf16* cur_gathered_kv_in_nz_ptr_1 = cur_gathered_kv_in_nz_ptr_0 + (B_TOPK_PER_V+1)*NUM_BF16_IN_VEC;
 
-    // asc_storealign_postupdate is buggy, it won't update the pointer, since CANN forgets to pass the pointer as reference
-    // As a result we have to use `vsstb`
-    asc_store_align_config_post config;
-    config.block_stride = B_TOPK_PER_V+1;
-    config.repeat_stride = FRACTAL_W*sizeof(bf16) / 32;
-    asc_store_align_config_post config_last_row;
-    config_last_row.block_stride = B_TOPK_PER_V+1;
-    config_last_row.repeat_stride = ((B_TOPK_PER_V+1)*NUM_BF16_IN_VEC*2 - (B_TOPK_PER_V-1)*FRACTAL_W)*sizeof(bf16) / 32;
+    constexpr uint16_t BLOCK_STRIDE = B_TOPK_PER_V + 1;
+    constexpr uint16_t ROW_STRIDE = FRACTAL_W * sizeof(bf16) / 32;
+    constexpr uint16_t LAST_ROW_STRIDE = ((B_TOPK_PER_V+1)*NUM_BF16_IN_VEC*2 - (B_TOPK_PER_V-1)*FRACTAL_W)*sizeof(bf16) / 32;
 
     /*
     Explanation about the loop structure below:
@@ -308,21 +304,9 @@ __simd_vf__ void Kernel<CONFIG>::kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferM
                 cur_gathered_kv_ptr,
                 i+1 == B_TOPK_PER_V ? -(int)((B_TOPK_PER_V-1)*D_QK) + (int)NUM_BF16_IN_VEC : (int)(D_QK - NUM_BF16_IN_VEC)
             );
-            int32_t cur_config = i+1 == B_TOPK_PER_V ? config_last_row.config : config.config;
-            vsstb(
-                cur_data[0],
-                cur_gathered_kv_in_nz_ptr_0,
-                cur_config,
-                full_mask,
-                POST_UPDATE
-            );
-            vsstb(
-                cur_data[1],
-                cur_gathered_kv_in_nz_ptr_1,
-                cur_config,
-                full_mask,
-                POST_UPDATE
-            );
+            uint16_t repeat_stride = i+1 == B_TOPK_PER_V ? LAST_ROW_STRIDE : ROW_STRIDE;
+            asc_storealign_postupdate(cur_gathered_kv_in_nz_ptr_0, cur_data[0], BLOCK_STRIDE, repeat_stride, full_mask);
+            asc_storealign_postupdate(cur_gathered_kv_in_nz_ptr_1, cur_data[1], BLOCK_STRIDE, repeat_stride, full_mask);
         }
     }
 }
@@ -331,6 +315,8 @@ __simd_vf__ void Kernel<CONFIG>::kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferM
 template<Config CONFIG>
 template<ModelType CACHE_MODEL_TYPE>
 __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx) {
+    constexpr uint16_t BLOCK_STRIDE = B_TOPK_PER_V + 1;
+    constexpr uint16_t REPEAT_STRIDE = BLOCK_STRIDE * (256 / 32);
     if constexpr (CACHE_MODEL_TYPE == ModelType::V41_FP4) {
         static_assert(HAVE_FP4 && FP4Format::D_QK == D_QK && FP4Format::QUANT_TILE_SIZE == 16);
         // V4.1 FP4: all 512 dimensions use E2M1 (even dimension in the low nibble),
@@ -340,11 +326,10 @@ __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ Uni
         __ubuf__ bf16* cur_dst_scales_ptr = (__ubuf__ bf16*)ub_buf.vf_scratchpad;
         constexpr uint32_t SCALE_LOAD_BLOCK_SIZE = FP4_UB_TOKEN_BYTES / 32;
         constexpr uint32_t SCALE_LOAD_REPEAT_SIZE = 8 * (FP4_UB_TOKEN_BYTES / 32);
-        constexpr uint32_t SCALE_LOAD_CTRL = (SCALE_LOAD_BLOCK_SIZE << 16u | SCALE_LOAD_REPEAT_SIZE & 0xFFFFu);
         #pragma unroll
         for (uint16_t row = 0; row < B_TOPK_PER_V; row += 8) {
             vector_fp8_e4m3fn_t packed;
-            vsldb(packed, cur_raw_scales_ptr, SCALE_LOAD_CTRL, full_mask, POST_UPDATE);
+            asc_loadalign_postupdate(packed, cur_raw_scales_ptr, SCALE_LOAD_BLOCK_SIZE, SCALE_LOAD_REPEAT_SIZE, full_mask);
             vector_float p0, p1, p2, p3;
             asc_e4m32float(p0, packed, full_mask, ASC_DISPERSE_FIRST_QUARTER);
             asc_e4m32float(p1, packed, full_mask, ASC_DISPERSE_SECOND_QUARTER);
@@ -360,9 +345,6 @@ __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ Uni
         asc_mem_bar(VST_VLD);
 
         auto none_mask = asc_create_mask_b16(PAT_ALLF);
-        asc_store_align_config_post config;
-        config.block_stride = B_TOPK_PER_V + 1;
-        config.repeat_stride = (B_TOPK_PER_V + 1) * (256 / 32);
         __ubuf__ fp4x2_e2m1_t* cur_payload_ptr = (__ubuf__ fp4x2_e2m1_t*)ub_buf.gathered_kv_fp4[kv_buf_idx][0];
         __ubuf__ bf16* cur_scales_ptr = (__ubuf__ bf16*)ub_buf.vf_scratchpad;
         __ubuf__ bf16* cur_dst_ptr = ub_buf.gathered_kv_in_nz;
@@ -381,7 +363,7 @@ __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ Uni
                 );
                 asc_e2m1x22bfloat16(values, packed, full_mask, ASC_DISPERSE_FIRST_QUARTER);
                 asc_mul(values, values, scale, full_mask);
-                vsstb(values, cur_dst_ptr, config.config, full_mask, POST_UPDATE);
+                asc_storealign_postupdate(cur_dst_ptr, values, BLOCK_STRIDE, REPEAT_STRIDE, full_mask);
             }
 
             vector_bf16 tmp;
@@ -414,9 +396,6 @@ __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ Uni
 
         // Now scales are converted to BF16
         asc_mem_bar(VST_VLD);
-        asc_store_align_config_post config;
-        config.block_stride = B_TOPK_PER_V+1;
-        config.repeat_stride = (B_TOPK_PER_V+1) * (256/32);
 
         __ubuf__ gathered_kv_t* cur_gathered_kv_ptr = ub_buf.gathered_kv[kv_buf_idx][0];
         __ubuf__ bf16* cur_gathered_scale_factors_ptr = (__ubuf__ bf16*)ub_buf.vf_scratchpad;
@@ -448,13 +427,7 @@ __simd_vf__ void Kernel<CONFIG>::kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ Uni
                 // Valid KV payloads are finite; masked gathers duplicate a valid token or retain zero/finite data.
                 asc_or((vector_uint32_t&)data_bf16, even_bf16_bits, (vector_uint32_t&)data_fp32_odd, full_mask);
                 asc_mul(data_bf16, data_bf16, scale_factors[chunk_idx], full_mask);
-                vsstb(
-                    data_bf16,
-                    cur_dst_ptr,
-                    config.config,
-                    full_mask,
-                    POST_UPDATE
-                );
+                asc_storealign_postupdate(cur_dst_ptr, data_bf16, BLOCK_STRIDE, REPEAT_STRIDE, full_mask);
             }
 
             vector_bf16 tmp;
@@ -658,9 +631,12 @@ __simd_vf__ void Kernel<CONFIG>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub
         for (uint32_t rg = 0; rg < NUM_ROW_GROUPS; ++rg) {
             vector_float p_even, p_odd;
             asc_loadalign_deintlv(p_even, p_odd, cur_p_ptr, 2*NUM_FLOAT_IN_VEC*rg);
-            // vmax with MODE_MERGING retains the original value of `dst` if one position is being masked-off
-            vmax(cur_rows_max[rg], cur_rows_max[rg], p_even, col_valid_even, MODE_MERGING);
-            vmax(cur_rows_max[rg], cur_rows_max[rg], p_odd, col_valid_odd, MODE_MERGING);
+            // asc_max zeros masked lanes. Preserve the running maximum for invalid indices.
+            vector_float candidate;
+            asc_max(candidate, cur_rows_max[rg], p_even, col_valid_even);
+            asc_select(cur_rows_max[rg], candidate, cur_rows_max[rg], col_valid_even);
+            asc_max(candidate, cur_rows_max[rg], p_odd, col_valid_odd);
+            asc_select(cur_rows_max[rg], candidate, cur_rows_max[rg], col_valid_odd);
         }
     }
 
@@ -909,13 +885,13 @@ __simd_vf__ void Kernel<CONFIG>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBuf
     asc_mem_bar(VST_VLD);   // Defer the loading of row_sum until now to workaround the overhead of the mem bar
     asc_loadalign(row_sum, ub_buf.row_sum[job_idx&1]);
 
-    vdup(row_max, -std::numeric_limits<float>::infinity(),is_row_all_masked, MODE_MERGING);
+    asc_duplicate_scalar_merge(row_max, -std::numeric_limits<float>::infinity(), is_row_all_masked);
     asc_storealign(ub_buf.row_max[job_idx&1], row_max, full_mask);
     
     vector_float lse;
     asc_ln(lse, row_sum, valid_rows);
     asc_add(lse, lse, row_max_for_o, full_mask);
-    vdup(lse, +std::numeric_limits<float>::infinity(),is_row_all_masked, MODE_MERGING);
+    asc_duplicate_scalar_merge(lse, +std::numeric_limits<float>::infinity(), is_row_all_masked);
     asc_storealign(ub_buf.row_sum[job_idx&1], lse, full_mask);
 
     vector_float row_sum_for_denorm = row_sum;
@@ -929,7 +905,7 @@ __simd_vf__ void Kernel<CONFIG>::get_final_lse_and_denorm_vf(__ubuf__ UnifiedBuf
     vector_float denorm;
     asc_duplicate_scalar(denorm, 1.0f);
     asc_div(denorm, denorm, row_sum_for_denorm, valid_rows);
-    vdup(denorm, 0, is_row_all_masked, MODE_MERGING);
+    asc_duplicate_scalar_merge(denorm, 0, is_row_all_masked);
 
     if constexpr (HAVE_Q_O_ROPE_AND_O_CAST) {
         // Repeat each number in denorm for 4 times, for `get_final_output_vf_with_cast_and_rope_stage2()`
@@ -1213,14 +1189,14 @@ __simd_vf__ void Kernel<CONFIG>::get_final_output_vf_with_cast_and_rope_stage2(_
 
 template<Config CONFIG>
 __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params params, const AuxParams aux_params) {
-    AscendC::InitSocState();
+    asc_init();
 
     // An AI core processes head [this_ai_core_start_head_idx, this_ai_core_start_head_idx + H_Q_PER_AI_CORE)
-    // Bisheng doesn't optimize get_block_idx()%1, hence the lazy initialization of the two offsets.
+    // Bisheng doesn't optimize block_idx%1, hence the lazy initialization of the two offsets.
     uint32_t head_split_idx = 0;
     uint32_t this_ai_core_start_head_idx = 0;
     if constexpr (NUM_HEAD_SPLITS > 1) {
-        head_split_idx = (uint32_t)get_block_idx() % NUM_HEAD_SPLITS;
+        head_split_idx = (uint32_t)block_idx % NUM_HEAD_SPLITS;
         this_ai_core_start_head_idx = head_split_idx * H_Q_PER_AI_CORE;
     }
 
@@ -1254,7 +1230,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
     };
 
     auto get_first_job = [&]() __aicore__ -> OuterLoopArgs {
-        return _get_outer_loop_args(0u, (uint32_t)get_block_idx() / NUM_HEAD_SPLITS);
+        return _get_outer_loop_args(0u, (uint32_t)block_idx / NUM_HEAD_SPLITS);
     };
 
     auto get_next_job = [&](const OuterLoopArgs &cur_job) __aicore__ -> OuterLoopArgs {
@@ -1309,7 +1285,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
         asc_icache_preload(reinterpret_cast<void *>(pc), 8);    // 8 = 16K (AIV's icache size) / 2K
 
-        uint32_t subblock_idx = (uint32_t)get_subblockid();
+        uint32_t subblock_idx = (uint32_t)asc_get_sub_block_id();
         uint32_t this_subblock_start_head_idx = this_ai_core_start_head_idx + subblock_idx * MMA_M_PER_V;
         uint32_t num_this_subblock_valid_heads = H_Q_PER_AI_CORE >= subblock_idx * MMA_M_PER_V ? min(H_Q_PER_AI_CORE - subblock_idx * MMA_M_PER_V, MMA_M_PER_V) : 0;   // AIV0 processes head [this_ai_core_start_head_idx, this_ai_core_start_head_idx + MMA_M_PER_V) and AIV1 processes the rest of this AI core's head half
         asc_set_gm2ub_loop_size(1ul, 1ul);
@@ -1318,26 +1294,26 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
 
         if constexpr (HAVE_ATTN_SINK) {
             asc_copy_gm2ub_align(ub_buf.attn_sink, params.attn_sink + this_subblock_start_head_idx, num_this_subblock_valid_heads * sizeof(float));
-            set_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ATTN_SINK_FULL));
+            asc_sync_notify(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ATTN_SINK_FULL));
         }
 
-        AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_P_EMPTY);
+        asc_sync_intra_arrive(PIPE_S, CrossCoreFlags::UBUF_P_EMPTY);
         #pragma unroll
         for (uint32_t i = 0; i < NUM_OUTPUT_FRAG_BUFS; ++i) 
-            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+i);
+            asc_sync_intra_arrive(PIPE_S, CrossCoreFlags::UBUF_O_FRAG_EMPTY+i);
         #pragma unroll
         for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) 
-            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_O_ACCUM_EMPTY+i);
+            asc_sync_intra_arrive(PIPE_S, CrossCoreFlags::UBUF_O_ACCUM_EMPTY+i);
         if constexpr (HAVE_Q_O_ROPE_AND_O_CAST) {
             #pragma unroll
             for (uint32_t i = 0; i < NUM_ROPE_COS_SIN_BUFS; ++i)
-                set_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + i));
+                asc_sync_notify(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + i));
             #pragma unroll
             for (uint32_t i = 0; i < NUM_UB_Q_FRAG_BUFS; ++i)
-                AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i);
+                asc_sync_intra_arrive(PIPE_S, CrossCoreFlags::UBUF_Q_FRAG_EMPTY + i);
             #pragma unroll
             for (uint32_t i = 0; i < NUM_UB_Q_FRAG_BUFS; ++i)
-                set_flag(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + i));
+                asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + i));
         }
 
         auto dispatch_cache_format = [&](bool is_extra, auto&& action) __aicore__ {
@@ -1353,9 +1329,9 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         auto clear_all_kv_bufs = [&]() __aicore__ {
             #pragma unroll 1
             for (uint32_t i = 0; i < NUM_UB_KV_BUFS; ++i) {
-                get_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i, false);
+                asc_lock(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i);
                 clear_kv_buf_vf(ub_buf, i);
-                rls_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i, false);
+                asc_unlock(PIPE_V, VectorCoreBufIDs::GATHERED_KV + i);
             }
         };
 
@@ -1378,7 +1354,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 index_base = params.indices + args.batch_or_s_q_idx * params.stride_indices_s_q + kv_block_idx * B_TOPK;
             }
-            get_buf(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES, false);
+            asc_lock(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES);
             // Graph padding can set topk_length to 0, which would issue a 0-byte MTE2 burst that the simulator flags as illegal
             if (index_copy_len > 0) {
                 asc_copy_gm2ub(
@@ -1387,7 +1363,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     index_copy_len * sizeof(int32_t)
                 );
             }
-            rls_buf(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES, false);
+            asc_unlock(PIPE_MTE2, VectorCoreBufIDs::RAW_INDICES);
         };
 
         uint32_t cur_index_buf_for_run_process_index = 0;
@@ -1397,12 +1373,17 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             if (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) != 0)
                 return;
 
+#if ASC_DEVKIT_MAJOR == 9 && ASC_DEVKIT_MINOR == 2
+            // The 9.2 headers declare asc_dcci_entire_ub but omit its implementation for dav-3510.
+            dcci((__ubuf__ int64_t*)0, cache_line_t::ENTIRE_DATA_CACHE, dcci_dst_t::CACHELINE_UB);
+#else
             asc_dcci_entire_ub();
+#endif
 
             uint32_t topk_length = IS_DECODE && is_extra_kv ? args.extra_topk_length : args.topk_length;
             uint32_t valid_len = topk_length - partial_kv_block_idx * B_TOPK;
-            get_buf(PIPE_V, VectorCoreBufIDs::RAW_INDICES, false);
-            get_buf(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES, false);
+            asc_lock(PIPE_V, VectorCoreBufIDs::RAW_INDICES);
+            asc_lock(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES);
             if constexpr (IS_DECODE) {
                 dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
                     process_kv_index_vf<CACHE_MODEL_TYPE>(
@@ -1419,8 +1400,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 process_kv_index_vf<MODEL_TYPE>(
                     ub_buf, cur_index_buf_for_run_process_index, params.s_kv, 0, valid_len, 0, aux_params.page_block_size_fast_div_mod);
             }
-            rls_buf(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES, false);
-            rls_buf(PIPE_V, VectorCoreBufIDs::RAW_INDICES, false);
+            asc_unlock(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES);
+            asc_unlock(PIPE_V, VectorCoreBufIDs::RAW_INDICES);
             if (args.job_idx == 0 && kv_block_idx == 0) {
                 // kv_nd2nz_vf(ub_buf, 0);  // VF Warmup
             }
@@ -1437,13 +1418,13 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 if (args.batch_or_s_q_idx + Q_TOKENS_PER_JOB_STEP < params.s_q)
                     asc_datacache_preload((__gm__ uint64_t *)(params.token_positions + args.batch_or_s_q_idx), Q_TOKENS_PER_JOB_STEP * sizeof(int32_t));
 
-                wait_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
+                asc_sync_wait(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
                 asc_copy_gm2ub(
                     ub_buf.rope_cos_sin_buf[rope_buf_idx],
                     params.cos_sin_cache + token_position * D_ROPE,
                     D_ROPE * sizeof(float)
                 );
-                set_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + rope_buf_idx));
+                asc_sync_notify(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + rope_buf_idx));
             }
         };
 
@@ -1456,11 +1437,11 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
 
             uint32_t kv_buf_idx = cur_run_issue_kv_gather_kv_buf_idx;
             plus_one_and_mod<NUM_UB_KV_BUFS>(cur_run_issue_kv_gather_kv_buf_idx);
-            get_buf(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+            asc_lock(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx);
 
             __ubuf__ int64_t* cur_ub_global_kv_ptr_offset = ub_buf.global_kv_ptr_offset + (kv_block_idx_in_group*B_TOPK + subblock_idx*B_TOPK_PER_V)/2;
             __ubuf__ int64_t* cur_ub_src_stride_in_gather2_ptr = ub_buf.src_stride_in_gather2 + (kv_block_idx_in_group*B_TOPK + subblock_idx*B_TOPK_PER_V)/2;
-            get_buf(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES, false);
+            asc_lock(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES);
 
             if constexpr (IS_DECODE) {
                 dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
@@ -1504,8 +1485,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 }
             }
             
-            rls_buf(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES, false);
-            rls_buf(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+            asc_unlock(PIPE_S, VectorCoreBufIDs::PROCESSED_INDICES);
+            asc_unlock(PIPE_MTE2, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx);
         };
 
         uint32_t run_kv_nd2nz_and_push_to_cube_kv_buf_idx = 0u;   // Self-incremental
@@ -1513,8 +1494,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         auto run_kv_nd2nz_and_push_to_cube = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             uint32_t kv_buf_idx = run_kv_nd2nz_and_push_to_cube_kv_buf_idx;
             plus_one_and_mod<NUM_UB_KV_BUFS>(run_kv_nd2nz_and_push_to_cube_kv_buf_idx);
-            get_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
-            get_buf(PIPE_V, VectorCoreBufIDs::KV_IN_NZ, false);
+            asc_lock(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx);
+            asc_lock(PIPE_V, VectorCoreBufIDs::KV_IN_NZ);
             if constexpr (!IS_DECODE) {
                 kv_nd2nz_for_prefill_vf(ub_buf, kv_buf_idx);
             } else {
@@ -1522,13 +1503,13 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     kv_dequant_and_nd2nz_for_decode_vf<CACHE_MODEL_TYPE>(ub_buf, kv_buf_idx);
                 });
             }
-            rls_buf(PIPE_V, VectorCoreBufIDs::KV_IN_NZ, false);
-            rls_buf(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx, false);
+            asc_unlock(PIPE_V, VectorCoreBufIDs::KV_IN_NZ);
+            asc_unlock(PIPE_V, VectorCoreBufIDs::GATHERED_KV + kv_buf_idx);
 
             uint32_t l1_kv_buf_idx = run_kv_nd2nz_and_push_to_cube_l1_kv_buf_idx;
             plus_one_and_mod<NUM_L1_KV_BUFS>(run_kv_nd2nz_and_push_to_cube_l1_kv_buf_idx);
-            get_buf(PIPE_MTE3, VectorCoreBufIDs::KV_IN_NZ, false);
-            AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(CrossCoreFlags::L1_KV_BUF_EMPTY+l1_kv_buf_idx);
+            asc_lock(PIPE_MTE3, VectorCoreBufIDs::KV_IN_NZ);
+            asc_sync_intra_wait(PIPE_MTE3, CrossCoreFlags::L1_KV_BUF_EMPTY+l1_kv_buf_idx);
             asc_copy_ub2l1(
                 (subblock_idx?l1_gathered_kv_buf_hi:l1_gathered_kv_buf_lo) + l1_kv_buf_idx*(B_TOPK_PER_V*D_QK),
                 ub_buf.gathered_kv_in_nz,
@@ -1537,8 +1518,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 /*src_gap=*/ 1,
                 /*dst_gap=*/ 0
             );
-            AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::L1_KV_BUF_FULL+l1_kv_buf_idx);
-            rls_buf(PIPE_MTE3, VectorCoreBufIDs::KV_IN_NZ, false);
+            asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::L1_KV_BUF_FULL+l1_kv_buf_idx);
+            asc_unlock(PIPE_MTE3, VectorCoreBufIDs::KV_IN_NZ);
 
             if (args.job_idx == 0 && kv_block_idx == 2) {
                 // VF warmup - prevent the cache-miss-like behaviour when we call one VF for the first time
@@ -1554,26 +1535,26 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 plus_one_and_mod<NUM_ROPE_COS_SIN_BUFS>(cur_run_q_rope_rope_cos_sin_buf_idx);
                 uint32_t q_l1_buf_idx = args.job_idx % NUM_L1_Q_BUFS;   // The same L1 Q buffer the CUBE Core loaded
 
-                wait_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + rope_buf_idx));
+                asc_sync_wait(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + rope_buf_idx));
 
                 uint32_t q_frag_idx = NUM_Q_FRAGS-1;
                 uint32_t q_frag_buf_idx = q_frag_idx % NUM_UB_Q_FRAG_BUFS;
 
-                wait_flag(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + q_frag_buf_idx));
-                AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_Q_FRAG_FULL + q_frag_buf_idx);
+                asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + q_frag_buf_idx));
+                asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_Q_FRAG_FULL + q_frag_buf_idx);
                 q_rope_vf(ub_buf, rope_buf_idx);
-                set_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::Q_FRAG_BUF_FULL + q_frag_buf_idx));
+                asc_sync_notify(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::Q_FRAG_BUF_FULL + q_frag_buf_idx));
 
-                wait_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::Q_FRAG_BUF_FULL + q_frag_buf_idx));
+                asc_sync_wait(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::Q_FRAG_BUF_FULL + q_frag_buf_idx));
                 asc_copy_ub2l1(
                     (subblock_idx ? l1_q_buf_hi : l1_q_buf_lo)
                         + q_l1_buf_idx * (MMA_M_PER_V * D_QK) + MMA_M_PER_V * (D_QK - D_ROPE),
                     ub_buf.q_frag[(NUM_Q_FRAGS-1) % NUM_UB_Q_FRAG_BUFS] + (Q_FRAG_D_QK - D_ROPE) * MMA_M_PER_V,
                     MMA_M_PER_V * D_ROPE * sizeof(bf16)
                 );
-                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::L1_Q_ROPE_FRAG_FULL);
-                AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::UBUF_Q_FRAG_EMPTY + q_frag_buf_idx);
-                set_flag(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + q_frag_buf_idx));
+                asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::L1_Q_ROPE_FRAG_FULL);
+                asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::UBUF_Q_FRAG_EMPTY + q_frag_buf_idx);
+                asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(VectorCoreFlags::Q_FRAG_BUF_EMPTY + q_frag_buf_idx));
             }
         };
 
@@ -1586,9 +1567,9 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 for (uint32_t q_frag_idx = NUM_Q_FRAGS-2; q_frag_idx != 0xffffffffu; --q_frag_idx) {
                     uint32_t q_frag_buf_idx = q_frag_idx % NUM_UB_Q_FRAG_BUFS;
 
-                    AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_Q_FRAG_FULL + q_frag_buf_idx);
+                    asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_Q_FRAG_FULL + q_frag_buf_idx);
                     q_norm_vf(ub_buf, args.job_idx, q_frag_idx, params.sm_scale, params.rms_norm_eps);
-                    AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_Q_FRAG_EMPTY + q_frag_buf_idx);
+                    asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_Q_FRAG_EMPTY + q_frag_buf_idx);
                 }
             }
         };
@@ -1601,8 +1582,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             if (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) == 0)
                 plus_one_and_mod<NUM_INDEX_BUFS>(cur_index_buf_idx_for_softmax);
 
-            AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_P_FULL);
-            get_buf(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
+            asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_P_FULL);
+            asc_lock(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
             uint32_t s_kv;
             if constexpr (IS_DECODE) {
                 s_kv = 0x7FFFFFFF;
@@ -1616,14 +1597,14 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             } else {
                 softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
             }
-            rls_buf(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
-            set_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
+            asc_unlock(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
+            asc_sync_notify(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
             if (kv_block_idx != 0) {
-                set_flag(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
+                asc_sync_notify(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
             }
 
-            wait_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
-            AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(CrossCoreFlags::L1_S_EMPTY);
+            asc_sync_wait(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
+            asc_sync_intra_wait(PIPE_MTE3, CrossCoreFlags::L1_S_EMPTY);
             asc_copy_ub2l1(
                 l1_s_buf + subblock_idx * MMA_M_PER_V * FRACTAL_W,
                 (__ubuf__ bf16*)ub_buf.p,
@@ -1632,21 +1613,21 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 MMA_M_PER_V * FRACTAL_W * sizeof(bf16) / 32,
                 (MMA_M - MMA_M_PER_V) * FRACTAL_W * sizeof(bf16) / 32
             );
-            AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::L1_S_FULL);
-            AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::UBUF_P_EMPTY);
+            asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::L1_S_FULL);
+            asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::UBUF_P_EMPTY);
         };
 
         auto run_get_final_lse_and_denorm = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             if (kv_block_idx+1 == args.num_topk_blocks) {
                 if constexpr (HAVE_ATTN_SINK) {
                     if (args.job_idx == 0)
-                        wait_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ATTN_SINK_FULL));
+                        asc_sync_wait(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ATTN_SINK_FULL));
                 }
-                get_buf(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
+                asc_lock(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
                 get_final_lse_and_denorm_vf(ub_buf, args.job_idx, params.sm_scale);
-                rls_buf(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
+                asc_unlock(PIPE_V, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
 
-                get_buf(PIPE_MTE3, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
+                asc_lock(PIPE_MTE3, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
                 if constexpr (!IS_DECODE) {
                     // Decoding doesn't have `max_logits`
                     asc_copy_ub2gm_align(
@@ -1668,15 +1649,15 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     ub_buf.row_sum[args.job_idx&1],
                     num_this_subblock_valid_heads * sizeof(float)
                 );
-                rls_buf(PIPE_MTE3, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1), false);
+                asc_unlock(PIPE_MTE3, VectorCoreBufIDs::FINAL_LOGITS_LSE + (args.job_idx&1));
             }
         };
 
         auto run_set_is_rescale_triggered_flag = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             if (kv_block_idx > 0) {
-                wait_flag(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
+                asc_sync_wait(PIPE_V, PIPE_S, event_t(VectorCoreFlags::ROW_MAX_MAX_DELTA_FULL));
                 ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8][subblock_idx] = ub_buf.row_max_max_delta[args.job_idx&1][kv_block_idx&1] > RESCALE_THRESHOLD;
-                AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
+                asc_sync_intra_arrive(PIPE_S, CrossCoreFlags::SS_BUFFER_FULL_V2C);
             }
         };
 
@@ -1687,7 +1668,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 return;
             }
 
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_C2V);
+            asc_sync_intra_wait(PIPE_S, CrossCoreFlags::SS_BUFFER_FULL_C2V);
             uint64_t t = *(volatile __ssbuf__ uint64_t*)ss_buf.is_rescale_triggered[args.job_idx%8][kv_block_idx%8];
             bool is_rescale_triggered = t > 0;   // Trigger o copy out when at least one VECTOR Core requires rescaling
 
@@ -1696,15 +1677,15 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 #pragma unroll 1
                 for (uint32_t i = 0; i < D_VO / OUTPUT_FRAG_D_VO; ++i) {
                     uint32_t cur_o_frag_buf_idx = i % NUM_OUTPUT_FRAG_BUFS;
-                    get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + i, false);
-                    AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
+                    asc_lock(PIPE_V, VectorCoreBufIDs::O_ACCUM + i);
+                    asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
                     if (o_copy_idx == 0) {
                         add_and_scale_o_vf<false>(ub_buf, i, cur_o_frag_buf_idx, params.sm_scale, args.job_idx, kv_block_idx);
                     } else {
                         add_and_scale_o_vf<true>(ub_buf, i, cur_o_frag_buf_idx, params.sm_scale, args.job_idx, kv_block_idx);
                     }
-                    AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
-                    rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + i, false);
+                    asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
+                    asc_unlock(PIPE_V, VectorCoreBufIDs::O_ACCUM + i);
                 }
                 o_copy_idx += 1;
             }
@@ -1760,51 +1741,51 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     #pragma unroll 1
                     for (uint32_t o_frag_idx = 0; o_frag_idx < NUM_OUTPUT_FRAGS - 1; ++o_frag_idx) {
                         uint32_t cur_o_frag_buf_idx = o_frag_idx % NUM_OUTPUT_FRAG_BUFS;
-                        get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
+                        asc_lock(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
                         if (have_previous_output_accum) {
-                            AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
+                            asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
                             get_final_output_vf_with_cast_and_rope_stage0<true>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
-                            AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
+                            asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
                         } else {
-                            AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+o_frag_idx);
+                            asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_ACCUM_FULL+o_frag_idx);
                             get_final_output_vf_with_cast_and_rope_stage0<false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
                         }
-                        rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
+                        asc_unlock(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
                     }
 
                 } else if (partial_copy_out_stage_idx == 1) {
                     uint32_t rope_buf_idx = cur_run_o_copy_out_rope_cos_sin_buf_idx;
                     plus_one_and_mod<NUM_ROPE_COS_SIN_BUFS>(cur_run_o_copy_out_rope_cos_sin_buf_idx);
 
-                    get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3, false);
+                    asc_lock(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3);
                     if (have_previous_output_accum) {
-                        AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
+                        asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_FULL+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
                         get_final_output_vf_with_cast_and_rope_stage1<true>(ub_buf, args.job_idx, rope_buf_idx);
-                        AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
+                        asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_EMPTY+(NUM_OUTPUT_FRAGS-1)%NUM_OUTPUT_FRAG_BUFS);
                     } else {
-                        AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+(NUM_OUTPUT_FRAGS-1));
+                        asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_ACCUM_FULL+(NUM_OUTPUT_FRAGS-1));
                         get_final_output_vf_with_cast_and_rope_stage1<false>(ub_buf, args.job_idx, rope_buf_idx);
                     }
-                    rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3, false);
-                    set_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
+                    asc_unlock(PIPE_V, VectorCoreBufIDs::O_ACCUM + 3);
+                    asc_sync_notify(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + rope_buf_idx));
 
                 } else {
                     #pragma unroll
                     for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
-                        get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + i, false);
+                        asc_lock(PIPE_V, VectorCoreBufIDs::O_ACCUM + i);
                     }
 
                     get_final_output_vf_with_cast_and_rope_stage2(ub_buf, args.job_idx);
 
                     #pragma unroll
                     for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
-                        rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + i, false);
+                        asc_unlock(PIPE_V, VectorCoreBufIDs::O_ACCUM + i);
                     }
 
                     if (num_this_subblock_valid_heads != 0) {
                         #pragma unroll
                         for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
-                            get_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i, false);
+                            asc_lock(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i);
                         }
 
                         // Layout of params.out_sf_scratchpad: [s_q][D_VO/SCALE_GRAN/4][heads][4]
@@ -1840,12 +1821,12 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                         
                         #pragma unroll
                         for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
-                            rls_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i, false);
+                            asc_unlock(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + i);
                         }
                         #pragma unroll
                         for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
                             // Must release CrossCoreFlags::UBUF_O_ACCUM_EMPTY + 0 after all MTE3 copies are finished (instead of the first MTE3) because all FP8 resides in `ub.output_accum[0]`
-                            AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
+                            asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
                         }
                     } else {
                         if (!have_next_job(args)) {
@@ -1854,7 +1835,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                         }
                         #pragma unroll
                         for (uint32_t i = 0; i < NUM_OUTPUT_FRAGS; ++i) {
-                            AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
+                            asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_O_ACCUM_EMPTY + i);
                         }
                     }
                 }
@@ -1876,18 +1857,18 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 for (uint32_t i = 0; i < num_o_frags_in_this_partial_copy_out; ++i) {
                     uint32_t o_frag_idx = i + start_o_frag_idx;
                     uint32_t cur_o_frag_buf_idx = o_frag_idx % NUM_OUTPUT_FRAG_BUFS;
-                    get_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
+                    asc_lock(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
                     if (have_previous_output_accum) {
-                        AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
+                        asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
                         get_final_output_vf<true>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
-                        AscendC::CrossCoreSetFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
+                        asc_sync_intra_arrive(PIPE_V, CrossCoreFlags::UBUF_O_FRAG_EMPTY+cur_o_frag_buf_idx);
                     } else {
-                        AscendC::CrossCoreWaitFlag<4, PIPE_V>(CrossCoreFlags::UBUF_O_ACCUM_FULL+o_frag_idx);
+                        asc_sync_intra_wait(PIPE_V, CrossCoreFlags::UBUF_O_ACCUM_FULL+o_frag_idx);
                         get_final_output_vf<false>(ub_buf, o_frag_idx, cur_o_frag_buf_idx, args.job_idx);
                     }
-                    rls_buf(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
+                    asc_unlock(PIPE_V, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
 
-                    get_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
+                    asc_lock(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
                     if (num_this_subblock_valid_heads != 0) {
                         // bf16 epilogue: `get_final_output_vf<false/true>` staged the fragment as bf16 in
                         // `output_accum` ([row][D_VO] bf16, this fragment at column i*OUTPUT_FRAG_D_VO)
@@ -1902,8 +1883,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                             OUTPUT_FRAG_D_VO * sizeof(bf16)
                         );
                     }
-                    rls_buf(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + o_frag_idx, false);
-                    AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(CrossCoreFlags::UBUF_O_ACCUM_EMPTY+o_frag_idx);
+                    asc_unlock(PIPE_MTE3, VectorCoreBufIDs::O_ACCUM + o_frag_idx);
+                    asc_sync_intra_arrive(PIPE_MTE3, CrossCoreFlags::UBUF_O_ACCUM_EMPTY+o_frag_idx);
                 }
             }
         };
@@ -1932,7 +1913,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             #define GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset) (systolic_arr_items[((offset)+systolic_array_head)%SYSTOLIC_ARR_DEPTH])
             #define ACTIVATE(offset, func) \
                 if (GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX) {\
-                    /*asc_sync_pipe(PIPE_ALL); if (get_block_idx() == 0 && subblock_idx == 0) printf("%d %s (%d, %d)\n", offset, #func, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).args.batch_or_s_q_idx, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx);*/ \
+                    /*asc_sync_pipe(PIPE_ALL); if (block_idx == 0 && subblock_idx == 0) printf("%d %s (%d, %d)\n", offset, #func, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).args.batch_or_s_q_idx, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx);*/ \
                     func(GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).args, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx); \
                 }
 
@@ -2030,22 +2011,22 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 total_q = (uint32_t)params.s_q;
             }
             #pragma unroll 1
-            for (uint32_t s_q_idx = (get_block_idx()*2 + get_subblockid()) * NUM_Q_TOKENS_PER_SF_TRANSPOSE; s_q_idx < total_q; s_q_idx += params.num_sm * NUM_VEC_CORE_PER_AI_CORE * NUM_Q_TOKENS_PER_SF_TRANSPOSE) {
+            for (uint32_t s_q_idx = ((uint32_t)block_idx * NUM_VEC_CORE_PER_AI_CORE + subblock_idx) * NUM_Q_TOKENS_PER_SF_TRANSPOSE; s_q_idx < total_q; s_q_idx += params.num_sm * NUM_VEC_CORE_PER_AI_CORE * NUM_Q_TOKENS_PER_SF_TRANSPOSE) {
                 uint32_t num_tokens = min(NUM_Q_TOKENS_PER_SF_TRANSPOSE, total_q - s_q_idx);
 
                 uint32_t cur_buf_idx = nxt_buf_idx;
                 plus_one_and_mod<NUM_SF_TRANSPOSE_BUFS>(nxt_buf_idx);
 
-                get_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_lock(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx);
                 asc_ndim_copy_gm2ub(
                     (__ubuf__ uint16_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
                     (__gm__ uint16_t*)(params.out_sf_scratchpad + (uint64_t)s_q_idx * (H_Q * NUM_SCALES_PER_TOKEN)),
                     2, H_Q, NUM_SCALES_PER_TOKEN / 4, num_tokens, 1,
                     0, 0, true, asc_load_l2_cache_mode::NOTALLOC_CLEAN
                 );
-                rls_buf(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_unlock(PIPE_MTE2, SF_BUF_START_IDX + cur_buf_idx);
 
-                get_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_lock(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx);
                 asc_copy_ub2gm_align(
                     (__gm__ uint8_t*)(params.out_sf) + s_q_idx * sizeof(uint16_t),
                     (__ubuf__ uint8_t*)(ub_buf_for_transpose.buf[cur_buf_idx]),
@@ -2055,7 +2036,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     params.stride_out_sf_head_dim * sizeof(uint16_t),
                     NUM_Q_TOKENS_PER_SF_TRANSPOSE * sizeof(uint16_t)
                 );
-                rls_buf(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx, false);
+                asc_unlock(PIPE_MTE3, SF_BUF_START_IDX + cur_buf_idx);
             }
         }
     } else {
@@ -2080,12 +2061,12 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             cross_core_set_flag_2aiv<PIPE_S>(CrossCoreFlags::L1_KV_BUF_EMPTY+i);
         #pragma unroll
         for (uint32_t i = 0; i < NUM_L1_Q_BUFS; ++i)
-            set_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+i));
+            asc_sync_notify(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+i));
 
         auto run_load_q = [&](const OuterLoopArgs &args) __aicore__ {
             // Load Q
             uint32_t q_l1_buf_idx = args.job_idx % NUM_L1_Q_BUFS;
-            wait_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
             __gm__ bf16* q_base;
             if constexpr (IS_DECODE) {
                 q_base = params.q + (uint64_t)args.batch_or_s_q_idx * params.stride_q_b;
@@ -2115,13 +2096,13 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 0u,
                 false
             );
-            set_flag(PIPE_MTE2, PIPE_MTE1, event_t(CubeCoreFlags::L1_Q_FULL+q_l1_buf_idx));
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE1, event_t(CubeCoreFlags::L1_Q_FULL+q_l1_buf_idx));
         };
 
         uint32_t cur_qk_gemm_l0a_buf_idx = 0u; // self-incremental
         uint32_t cur_qk_gemm_kv_l1_buf_idx = 0u;
         auto run_qk_gemm = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
-            // asc_sync_pipe(PIPE_ALL); if (get_block_idx() == 0) printf("QK %d, %d\n", args.batch_or_s_q_idx, kv_block_idx);
+            // asc_sync_pipe(PIPE_ALL); if (block_idx == 0) printf("QK %d, %d\n", args.batch_or_s_q_idx, kv_block_idx);
             // Pipelined: Load Q to L0A, load K to L0B, issue MMA
             bool is_first_block = kv_block_idx == 0;
             asc_set_mmad_direction_m();
@@ -2129,7 +2110,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
             plus_one_and_mod<NUM_L1_KV_BUFS>(cur_qk_gemm_kv_l1_buf_idx);
             uint32_t q_l1_buf_idx = args.job_idx % NUM_L1_Q_BUFS;
             if (is_first_block) {
-                wait_flag(PIPE_MTE2, PIPE_MTE1, event_t(CubeCoreFlags::L1_Q_FULL+q_l1_buf_idx));
+                asc_sync_wait(PIPE_MTE2, PIPE_MTE1, event_t(CubeCoreFlags::L1_Q_FULL+q_l1_buf_idx));
             }
             auto send_one_q_frag_to_ub = [&](uint32_t frag_idx) __aicore__ {
                 if (HAVE_Q_O_ROPE_AND_O_CAST && is_first_block) {
@@ -2162,7 +2143,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 if (tile_idx == 0) {
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_KV_BUF_FULL+kv_l1_buf_idx);
                 }
-                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_lock(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
                 asc_copy_l12l0b(
                     l0b_buf + kv_l0b_buf_idx*(B_TOPK*L12L0_TILE_SIZE),
                     l1_gathered_kv_buf_lo + kv_l1_buf_idx*(B_TOPK_PER_V*D_QK),
@@ -2177,7 +2158,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
                     B_TOPK_PER_V / FRACTAL_H, B_TOPK / FRACTAL_H
                 );
-                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_unlock(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
 
                 // Load Q to L0B
                 uint32_t q_l0a_buf_idx = cur_qk_gemm_l0a_buf_idx;
@@ -2185,7 +2166,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 if (HAVE_Q_O_ROPE_AND_O_CAST && is_first_block && is_last_tile) {
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_Q_ROPE_FRAG_FULL);  // Wait for VECTOR core's RoPE result
                 }
-                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                asc_lock(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx);
                 asc_copy_l12l0a(
                     l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
                     l1_q_buf_lo + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
@@ -2200,15 +2181,15 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
                     MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
                 );
-                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                asc_unlock(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx);
 
                 if (is_last_tile && kv_block_idx+1 == args.num_topk_blocks) {
-                    set_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
+                    asc_sync_notify(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
                 }
                 
                 // Issue QK^T MMA
-                get_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
-                get_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_lock(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx);
+                asc_lock(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
                 asc_mmad(
                     l0c_p_buf,
                     l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
@@ -2217,8 +2198,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     is_last_tile ? 3 : 2,
                     true, false, tile_idx == 0
                 );
-                rls_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
-                rls_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_unlock(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx);
+                asc_unlock(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
             }
 
             if constexpr (HAVE_Q_NORM) {
@@ -2249,7 +2230,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
         uint32_t cur_sv_gemm_o_copy_out_cnt = 0u;
         uint32_t cur_sv_gemm_kv_l1_buf_idx = 0u;
         auto run_sv_gemm = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
-            // asc_sync_pipe(PIPE_ALL); if (get_block_idx() == 0) printf("SV %d, %d\n", args.batch_or_s_q_idx, kv_block_idx);
+            // asc_sync_pipe(PIPE_ALL); if (block_idx == 0) printf("SV %d, %d\n", args.batch_or_s_q_idx, kv_block_idx);
             bool is_last_block = kv_block_idx+1 == args.num_topk_blocks;
             
             auto trigger_o_copy_out = [&]<bool IS_LAST_BLOCK>() __aicore__ {
@@ -2260,8 +2241,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 */
                 uint32_t unit_flag = IS_LAST_BLOCK ? 3 : 0;
                 if constexpr (not IS_LAST_BLOCK) {
-                    set_flag(PIPE_M, PIPE_FIX, event_t(CubeCoreFlags::L0C_O_FULL));
-                    wait_flag(PIPE_M, PIPE_FIX, event_t(CubeCoreFlags::L0C_O_FULL));
+                    asc_sync_notify(PIPE_M, PIPE_FIX, event_t(CubeCoreFlags::L0C_O_FULL));
+                    asc_sync_wait(PIPE_M, PIPE_FIX, event_t(CubeCoreFlags::L0C_O_FULL));
                 }
                 static_assert(D_VO % OUTPUT_FRAG_D_VO == 0);
                 bool should_save_to_output_accum = IS_LAST_BLOCK && cur_sv_gemm_o_copy_out_cnt == 0;
@@ -2297,8 +2278,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     cross_core_set_flag_2aiv<PIPE_FIX>(should_save_to_output_accum ? CrossCoreFlags::UBUF_O_ACCUM_FULL+i : CrossCoreFlags::UBUF_O_FRAG_FULL+cur_o_frag_buf_idx);
                 }
                 if constexpr (not IS_LAST_BLOCK) {
-                    set_flag(PIPE_FIX, PIPE_M, event_t(CubeCoreFlags::L0C_O_EMPTY));
-                    wait_flag(PIPE_FIX, PIPE_M, event_t(CubeCoreFlags::L0C_O_EMPTY));
+                    asc_sync_notify(PIPE_FIX, PIPE_M, event_t(CubeCoreFlags::L0C_O_EMPTY));
+                    asc_sync_wait(PIPE_FIX, PIPE_M, event_t(CubeCoreFlags::L0C_O_EMPTY));
                 }
             };
 
@@ -2315,7 +2296,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                 // Load V to L0B
                 uint32_t kv_l0b_buf_idx = tile_idx;
                 bool is_last_tile = tile_idx+1 == D_QK / L12L0_TILE_SIZE;
-                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_lock(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
                 asc_copy_l12l0b_transpose(
                     l0b_buf + kv_l0b_buf_idx * (B_TOPK * L12L0_TILE_SIZE),
                     l1_gathered_kv_buf_lo + kv_l1_buf_idx*(B_TOPK_PER_V*D_QK),
@@ -2330,7 +2311,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
                     B_TOPK_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_H
                 );
-                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_unlock(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
                 if (is_last_tile) {
                     cross_core_set_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_KV_BUF_EMPTY+kv_l1_buf_idx);
                 }
@@ -2339,7 +2320,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     // Load S to L0A
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_S_FULL);
                     plus_one_and_mod<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
-                    get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                    asc_lock(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx);
                     asc_copy_l12l0a(
                         s_l0a_buf_ptr,
                         l1_s_buf,
@@ -2347,9 +2328,9 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                         MMA_M / FRACTAL_H, B_TOPK / FRACTAL_W,
                         MMA_M / FRACTAL_H, MMA_M / FRACTAL_H
                     );
-                    rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                    asc_unlock(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx);
                     cross_core_set_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_S_EMPTY);
-                    get_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+                    asc_lock(PIPE_M, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx);
 
                     // Read ss buf, and decide whether to copy back the current o_accumulator before MMA
                     if (kv_block_idx > 0) {
@@ -2370,7 +2351,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
 
                 // Issue SV MMA
                 uint32_t unit_flag = is_last_block ? 3 : (kv_block_idx == 0 ? 2 : 0);
-                get_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_lock(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
                 asc_mmad(
                     l0c_out_buf + tile_idx * (MMA_M * L12L0_TILE_SIZE),
                     s_l0a_buf_ptr,
@@ -2380,9 +2361,9 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
                     true, false,
                     kv_block_idx == 0 || should_trigger_o_copy_out_before_mma  // Drop the last value when this block is the first block or the previous block is copied out
                 );
-                rls_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
+                asc_unlock(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx);
             }
-            rls_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
+            asc_unlock(PIPE_M, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx);
 
             if (is_last_block) {
                 trigger_o_copy_out.template operator()<true>();
